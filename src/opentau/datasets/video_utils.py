@@ -97,6 +97,7 @@ Example:
 import importlib
 import json
 import logging
+import math
 import shutil
 import subprocess
 import warnings
@@ -646,3 +647,160 @@ def get_image_pixel_channels(image: Image) -> int:
         return 4  # RGBA
     else:
         raise ValueError("Unknown format")
+
+
+def resample_and_trim_video(
+    input_path: Path | str,
+    output_path: Path | str,
+    target_fps: int,
+    num_frames: int,
+    vcodec: str = "libsvtav1",
+    pix_fmt: str = "yuv420p",
+    g: int | None = 2,
+    crf: int | None = 30,
+    fast_decode: int = 0,
+    log_level: str | None = "error",
+    overwrite: bool = False,
+    start_time: float | None = None,
+) -> None:
+    """Resample a video to the target FPS and trim it to exactly *num_frames* frames.
+
+    This is used to attach a pre-recorded MP4 to a :class:`LeRobotDataset`
+    episode whose non-visual observations have already been saved.  The source
+    video is re-encoded at ``target_fps`` and cropped so that the output
+    contains exactly ``num_frames`` frames (i.e. a duration of
+    ``num_frames / target_fps`` seconds, starting from ``start_time`` seconds
+    into the input, or from the beginning if ``start_time`` is ``None``).
+
+    Args:
+        input_path: Path to the source video file.
+        output_path: Path where the resampled/trimmed video will be written.
+        target_fps: Desired output frames per second.
+        num_frames: Exact number of frames the output video must contain.
+        vcodec: Video codec to use. Defaults to "libsvtav1".
+        pix_fmt: Pixel format. Defaults to "yuv420p".
+        g: GOP (Group of Pictures) size. Defaults to 2.
+        crf: Constant Rate Factor for quality control. Defaults to 30.
+        fast_decode: Fast decode parameter for libsvtav1. Defaults to 0.
+        log_level: FFmpeg log level. Defaults to "error".
+        overwrite: Whether to overwrite an existing output file. Defaults to False.
+        start_time: Optional start offset in seconds into the source video.
+            When provided, ``-ss`` is placed before ``-i`` for fast input
+            seeking. Defaults to None (start from the beginning).
+
+    Raises:
+        FileNotFoundError: If ``input_path`` does not exist.
+        OSError: If ffmpeg is not found or the output file is not produced.
+        ValueError: If the resulting video does not have the expected number of
+            frames (tolerance of ±1 frame to account for codec rounding).
+    """
+    input_path = Path(input_path)
+    output_path = Path(output_path)
+
+    if num_frames <= 0:
+        raise ValueError(f"`num_frames` must be > 0, got {num_frames}.")
+
+    if target_fps <= 0:
+        raise ValueError(f"`target_fps` must be > 0, got {target_fps}.")
+
+    if start_time is not None and (not math.isfinite(start_time) or start_time < 0):
+        raise ValueError(f"`start_time` must be a finite non-negative number, got {start_time}.")
+
+    if not input_path.is_file():
+        raise FileNotFoundError(f"Input video not found: {input_path}")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    ffmpeg_path = shutil.which("ffmpeg")
+    if ffmpeg_path is None:
+        raise OSError("ffmpeg not found in PATH. Install ffmpeg to process videos.")
+
+    if vcodec == "libsvtav1":
+        vcodec = get_safe_encoding_vcodec()
+
+    # Duration to keep: num_frames / target_fps
+    duration = num_frames / target_fps
+
+    input_args: list[tuple[str, str]] = []
+    if start_time is not None:
+        input_args.append(("-ss", f"{start_time:.9f}"))
+    input_args.append(("-i", str(input_path)))
+
+    ffmpeg_args = OrderedDict(
+        input_args
+        + [
+            ("-t", f"{duration:.6f}"),
+            ("-r", str(target_fps)),
+            ("-vcodec", vcodec),
+            ("-pix_fmt", pix_fmt),
+        ]
+    )
+
+    if g is not None:
+        ffmpeg_args["-g"] = str(g)
+
+    if crf is not None:
+        ffmpeg_args["-crf"] = str(crf)
+
+    if fast_decode:
+        key = "-svtav1-params" if vcodec == "libsvtav1" else "-tune"
+        value = f"fast-decode={fast_decode}" if vcodec == "libsvtav1" else "fastdecode"
+        ffmpeg_args[key] = value
+
+    if log_level is not None:
+        ffmpeg_args["-loglevel"] = str(log_level)
+
+    ffmpeg_args_list = [item for pair in ffmpeg_args.items() for item in pair]
+    if overwrite:
+        ffmpeg_args_list.append("-y")
+
+    ffmpeg_cmd = [ffmpeg_path] + ffmpeg_args_list + [str(output_path)]
+    subprocess.run(ffmpeg_cmd, check=True, stdin=subprocess.DEVNULL)
+
+    if not output_path.exists():
+        raise OSError(
+            f"Video resampling/trimming did not work. File not found: {output_path}. "
+            f"Try running the command manually to debug: `{' '.join(ffmpeg_cmd)}`"
+        )
+
+    # Verify frame count
+    ffprobe_path = shutil.which("ffprobe")
+    if not ffprobe_path:
+        raise OSError(
+            "ffprobe is required to validate the output video frame count but was not found in PATH. "
+            "Install ffprobe (usually distributed with ffmpeg) and retry."
+        )
+
+    info = get_video_info(str(output_path))
+    actual_fps = info["video.fps"]
+
+    result = subprocess.run(
+        [
+            ffprobe_path,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-count_frames",
+            "-show_entries",
+            "stream=nb_read_frames",
+            "-of",
+            "csv=p=0",
+            str(output_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0 or not result.stdout.strip().isdigit():
+        raise OSError(
+            f"Failed to validate output video frame count with ffprobe for {output_path}. "
+            f"Return code: {result.returncode}. stderr: {result.stderr.strip()}"
+        )
+
+    actual_frames = int(result.stdout.strip())
+    if abs(actual_frames - num_frames) > 1:
+        raise ValueError(
+            f"Resampled video has {actual_frames} frames but expected {num_frames}. "
+            f"Source: {input_path}, target FPS: {target_fps}, duration: {duration:.4f}s. "
+            f"Actual FPS in output: {actual_fps}"
+        )

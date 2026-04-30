@@ -33,7 +33,13 @@ from huggingface_hub.errors import HfHubHTTPError
 from opentau.configs import parser
 from opentau.configs.default import DatasetMixtureConfig, EvalConfig, WandBConfig
 from opentau.configs.deployment import ServerConfig
-from opentau.configs.policies import PreTrainedConfig
+from opentau.configs.policies import (
+    PreTrainedConfig,
+    load_stripped_config_to_tempfile,
+    strip_deprecated_fields_from_json,
+    warn_deprecated_latency_fields,
+    warn_removed_policy_fields,
+)
 from opentau.envs.configs import EnvConfig
 from opentau.optim import OptimizerConfig
 from opentau.optim.schedulers import LRSchedulerConfig
@@ -266,6 +272,31 @@ class TrainPipelineConfig(HubMixin):
             self.policy.max_action_state = self.max_action_dim
             self.policy.chunk_size = self.action_chunk
 
+            # Sync observation-history settings from dataset_mixture to policy.
+            # The policy's ``n_obs_steps`` determines the T dimension its
+            # encoder expects; the dataset_mixture's ``n_obs_history`` is
+            # what the dataloader actually produces. They must agree.
+            if self.dataset_mixture is not None:
+                dm = self.dataset_mixture
+                dm_n_obs = dm.n_obs_history if dm.n_obs_history is not None else 1
+                if self.policy.n_obs_steps != dm_n_obs:
+                    raise ValueError(
+                        f"policy.n_obs_steps ({self.policy.n_obs_steps}) != "
+                        f"dataset_mixture.n_obs_history ({dm.n_obs_history}; "
+                        "treated as 1 when unset). Set dataset_mixture.n_obs_history "
+                        "to match policy.n_obs_steps."
+                    )
+                # Only some policies (currently pi05_mem) carry a
+                # ``history_interval`` field for inference-buffer sampling.
+                if hasattr(self.policy, "history_interval"):
+                    if self.policy.history_interval is None:
+                        self.policy.history_interval = dm.history_interval
+                    elif (self.policy.history_interval or 1) != (dm.history_interval or 1):
+                        raise ValueError(
+                            f"policy.history_interval ({self.policy.history_interval}) != "
+                            f"dataset_mixture.history_interval ({dm.history_interval})"
+                        )
+
     @classmethod
     def __get_path_fields__(cls) -> list[str]:
         """Get list of field names that support path-based loading.
@@ -292,8 +323,10 @@ class TrainPipelineConfig(HubMixin):
         Args:
             save_directory: Directory path where the configuration will be saved.
         """
-        with open(save_directory / TRAIN_CONFIG_NAME, "w") as f, draccus.config_type("json"):
+        config_path = save_directory / TRAIN_CONFIG_NAME
+        with open(config_path, "w") as f, draccus.config_type("json"):
             draccus.dump(self, f, indent=4)
+        strip_deprecated_fields_from_json(config_path)
 
     @classmethod
     def from_pretrained(
@@ -370,6 +403,17 @@ class TrainPipelineConfig(HubMixin):
                 ) from e
 
         cli_args = kwargs.pop("cli_args", [])
-        cfg = draccus.parse(cls, config_file, args=cli_args)
 
-        return cfg
+        if config_file is None:
+            return draccus.parse(cls, config_file, args=cli_args)
+
+        warn_deprecated_latency_fields(config_file)
+        warn_removed_policy_fields(config_file)
+        # Strip deprecated/removed keys via a temp file rather than mutating the
+        # source — `config_file` may be an HF cache symlink to a content-addressed
+        # blob, where a rewrite would silently corrupt the cache.
+        tmp_config = load_stripped_config_to_tempfile(config_file)
+        try:
+            return draccus.parse(cls, str(tmp_config), args=cli_args)
+        finally:
+            tmp_config.unlink(missing_ok=True)

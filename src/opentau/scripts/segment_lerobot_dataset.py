@@ -29,9 +29,12 @@ An example of segments.json can be found in `configs/examples/segments.json`.
 
 import argparse
 import json
+import logging
 import math
+import os
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, cast
@@ -39,6 +42,7 @@ from typing import Any, cast
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+from tqdm import tqdm
 
 from opentau.datasets.compute_stats import compute_episode_stats
 from opentau.datasets.lerobot_dataset import CODEBASE_VERSION, LeRobotDatasetMetadata
@@ -50,6 +54,10 @@ from opentau.datasets.utils import (
     write_episode_stats,
     write_json,
 )
+
+logger = logging.getLogger(__name__)
+
+FFMPEG_MAX_WORKERS_ENV_VAR = "OPENTAU_FFMPEG_MAX_WORKERS"
 
 
 def parse_args() -> argparse.Namespace:
@@ -66,6 +74,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("input_root", type=Path, help="Path to source LeRobot dataset root.")
     parser.add_argument("output_root", type=Path, help="Path to output dataset root (must not exist).")
     parser.add_argument("segments_json", type=Path, help="Path to JSON segmentation plan.")
+    parser.add_argument(
+        "--ffmpeg-max-workers",
+        type=int,
+        default=None,
+        help=(
+            "Override the worker count used to dispatch parallel ffmpeg trim jobs. "
+            "Must be an integer in [1, 64]. When unset, falls back to the "
+            f"{FFMPEG_MAX_WORKERS_ENV_VAR} environment variable, then to "
+            "min(16, (os.cpu_count() or 4) * 2)."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -188,6 +207,70 @@ def _trim_video_segment(src_video_path: Path, dst_video_path: Path, start_frame:
         )
 
 
+def _ffmpeg_trim_max_workers(override: int | None = None) -> int:
+    """Return the worker count for parallel ffmpeg trimming.
+
+    Resolution order:
+
+    1. If ``override`` is not ``None``, it is treated as the authoritative
+       value (typically sourced from the ``--ffmpeg-max-workers`` CLI flag).
+       It must be an integer in the closed range ``[1, 64]``; otherwise
+       :class:`ValueError` is raised — explicit user overrides never fall
+       back silently.
+    2. Otherwise, if the environment variable ``OPENTAU_FFMPEG_MAX_WORKERS``
+       is set, it must parse as an integer in ``[1, 64]``. Invalid or
+       out-of-range values are rejected with a logged warning and the
+       default is used instead (never silently fall through).
+    3. Otherwise, fall back to ``min(16, (os.cpu_count() or 4) * 2)``.
+
+    The default is a pragmatic cap for dispatching external ffmpeg
+    processes. ``ThreadPoolExecutor`` is appropriate here because the
+    Python threads only launch subprocesses and wait for them to finish;
+    the actual work happens in ffmpeg itself, so the GIL is not a concern.
+    For CPU-heavy codecs (e.g. AV1 software decode), shared decoder CPU can
+    become the bottleneck before the worker count is saturated — in that
+    case tune via ``--ffmpeg-max-workers`` or the environment variable.
+
+    Args:
+        override: Explicit worker count from a CLI flag. ``None`` means no
+            override was provided; otherwise it must be in ``[1, 64]``.
+
+    Returns:
+        The number of threads to use in the ``ThreadPoolExecutor`` that
+        dispatches ffmpeg trim jobs. Guaranteed to be at least ``1``.
+
+    Raises:
+        ValueError: If ``override`` is provided but not an integer in
+            ``[1, 64]``.
+    """
+    if override is not None:
+        if not isinstance(override, int) or isinstance(override, bool) or not (1 <= override <= 64):
+            raise ValueError(f"--ffmpeg-max-workers must be an integer in [1, 64], got {override!r}.")
+        return override
+
+    raw = os.environ.get(FFMPEG_MAX_WORKERS_ENV_VAR)
+    if raw is not None and raw.strip() != "":
+        stripped = raw.strip()
+        try:
+            v = int(stripped)
+        except ValueError:
+            logger.warning(
+                "Ignoring %s=%r: not an integer. Falling back to the default worker count.",
+                FFMPEG_MAX_WORKERS_ENV_VAR,
+                raw,
+            )
+        else:
+            if 1 <= v <= 64:
+                return v
+            logger.warning(
+                "Ignoring %s=%d: outside the allowed range [1, 64]. Falling back to the default worker count.",
+                FFMPEG_MAX_WORKERS_ENV_VAR,
+                v,
+            )
+    cpu = os.cpu_count() or 4
+    return max(1, min(16, cpu * 2))
+
+
 def _copy_segment_images_and_rewrite_column(
     image_cells: list[Any],
     input_root: Path,
@@ -278,6 +361,7 @@ def segment_dataset(
     input_root: Path,
     output_root: Path,
     segments_by_episode: dict[int, list[tuple[int, int]]],
+    ffmpeg_max_workers: int | None = None,
 ) -> None:
     """Create a new segmented dataset from one or more source episodes.
 
@@ -286,6 +370,10 @@ def segment_dataset(
         output_root: Destination directory for the new dataset. Must not exist.
         segments_by_episode: Mapping from source episode id to list of
             ``(start, end)`` frame ranges in ``[start, end)`` form.
+        ffmpeg_max_workers: Explicit worker count for the parallel ffmpeg
+            trim pool. ``None`` lets :func:`_ffmpeg_trim_max_workers` decide
+            based on the ``OPENTAU_FFMPEG_MAX_WORKERS`` env var or the
+            CPU-based default.
 
     Notes:
         For visual features (``dtype`` in ``{"image", "video"}``), per-episode
@@ -330,7 +418,9 @@ def segment_dataset(
     output_root.mkdir(parents=True, exist_ok=False)
     chunks_size = int(source_meta.chunks_size)
     global_index_offset = 0
-    total_frames = 0
+    total_frames_to_process = sum(
+        end - start for segments in segments_by_episode.values() for start, end in segments
+    )
     output_episodes: list[dict] = []
 
     # Write tasks as-is so existing task_index values remain valid.
@@ -345,132 +435,152 @@ def segment_dataset(
     video_path_template_str = cast(str, video_path_template) if video_path_template is not None else ""
     source_tables: dict[int, pa.Table] = {}
     output_episode_index = 0
+    ffmpeg_jobs: list[tuple[Path, Path, int, int]] = []
 
-    for episode_id, segments in segments_by_episode.items():
-        source_episode_stats = source_meta.episodes_stats.get(cast(Any, episode_id), {})
-        if episode_id not in source_tables:
-            source_parquet_path = input_root / source_meta.get_data_file_path(episode_id)
-            if not source_parquet_path.is_file():
-                raise ValueError(
-                    f"Missing source parquet file for episode {episode_id}: {source_parquet_path}"
-                )
-            source_table = pq.read_table(source_parquet_path)
-            source_length = int(source_meta.episodes[episode_id]["length"])
-            if source_table.num_rows != source_length:
-                raise ValueError(
-                    f"Source metadata length ({source_length}) does not match parquet row count ({source_table.num_rows})."
-                )
-            source_tables[episode_id] = source_table
-        source_table = source_tables[episode_id]
+    with tqdm(total=total_frames_to_process, desc="Segmenting frames", unit="frame") as pbar:
+        for episode_id, segments in segments_by_episode.items():
+            source_episode_stats = source_meta.episodes_stats.get(cast(Any, episode_id), {})
+            if episode_id not in source_tables:
+                source_parquet_path = input_root / source_meta.get_data_file_path(episode_id)
+                if not source_parquet_path.is_file():
+                    raise ValueError(
+                        f"Missing source parquet file for episode {episode_id}: {source_parquet_path}"
+                    )
+                source_table = pq.read_table(source_parquet_path)
+                source_length = int(source_meta.episodes[episode_id]["length"])
+                if source_table.num_rows != source_length:
+                    raise ValueError(
+                        f"Source metadata length ({source_length}) does not match parquet row count ({source_table.num_rows})."
+                    )
+                source_tables[episode_id] = source_table
+            source_table = source_tables[episode_id]
 
-        for start, end in segments:
-            seg_len = end - start
-            seg_table = source_table.slice(start, seg_len)
+            for start, end in segments:
+                seg_len = end - start
+                seg_table = source_table.slice(start, seg_len)
 
-            replacement_arrays = {
-                "episode_index": pa.array(np.full(seg_len, output_episode_index, dtype=np.int64)),
-                "frame_index": pa.array(np.arange(seg_len, dtype=np.int64)),
-                "index": pa.array(
-                    np.arange(global_index_offset, global_index_offset + seg_len, dtype=np.int64)
-                ),
-            }
-            for key, arr in replacement_arrays.items():
-                col_idx = seg_table.schema.get_field_index(key)
-                if col_idx >= 0:
-                    seg_table = seg_table.set_column(col_idx, key, arr)
-
-            # Recompute timestamps from local frame_index to avoid subtraction drift.
-            if "timestamp" in seg_table.column_names:
-                ts_idx = seg_table.schema.get_field_index("timestamp")
-                recomputed_ts = np.arange(seg_len, dtype=np.float64) / float(source_meta.fps)
-                seg_table = seg_table.set_column(
-                    ts_idx,
-                    "timestamp",
-                    pa.array(recomputed_ts, type=seg_table.schema.field("timestamp").type),
-                )
-
-            # For image-based datasets, copy only the segment frames and rewrite image references.
-            for image_key in image_keys:
-                if image_key not in seg_table.column_names:
-                    continue
-                col_idx = seg_table.schema.get_field_index(image_key)
-                image_cells = seg_table.column(image_key).to_pylist()
-                rewritten = _copy_segment_images_and_rewrite_column(
-                    image_cells=image_cells,
-                    input_root=input_root,
-                    output_root=output_root,
-                    image_key=image_key,
-                    output_episode_index=output_episode_index,
-                    source_episode_index=episode_id,
-                    source_segment_start=start,
-                )
-                seg_table = seg_table.set_column(
-                    col_idx, image_key, pa.array(rewritten, type=seg_table.schema.field(image_key).type)
-                )
-
-            episode_chunk = output_episode_index // chunks_size
-            output_parquet_path = output_root / source_meta.data_path.format(
-                episode_chunk=episode_chunk,
-                episode_index=output_episode_index,
-            )
-            output_parquet_path.parent.mkdir(parents=True, exist_ok=True)
-            pq.write_table(seg_table, output_parquet_path)
-
-            # Build tasks list for this segment from task_index values present in rows.
-            task_indices = seg_table.column("task_index").to_pylist()
-            seen_task_indices = set()
-            episode_tasks = []
-            for task_index in task_indices:
-                if task_index in seen_task_indices:
-                    continue
-                seen_task_indices.add(task_index)
-                episode_tasks.append(source_meta.tasks[int(task_index)])
-
-            output_episodes.append(
-                {
-                    "episode_index": output_episode_index,
-                    "tasks": episode_tasks,
-                    "length": seg_len,
+                replacement_arrays = {
+                    "episode_index": pa.array(np.full(seg_len, output_episode_index, dtype=np.int64)),
+                    "frame_index": pa.array(np.arange(seg_len, dtype=np.int64)),
+                    "index": pa.array(
+                        np.arange(global_index_offset, global_index_offset + seg_len, dtype=np.int64)
+                    ),
                 }
-            )
+                for key, arr in replacement_arrays.items():
+                    col_idx = seg_table.schema.get_field_index(key)
+                    if col_idx >= 0:
+                        seg_table = seg_table.set_column(col_idx, key, arr)
 
-            stats_features = {
-                key: feature
-                for key, feature in source_meta.features.items()
-                if feature["dtype"] not in ["image", "video", "string"] and key in seg_table.column_names
-            }
-            stats_data: dict[str, list[str] | np.ndarray] = {
-                key: _to_numpy_for_stats(seg_table.column(key)) for key in stats_features
-            }
-            episode_stats = compute_episode_stats(stats_data, stats_features)
+                # Recompute timestamps from local frame_index to avoid subtraction drift.
+                if "timestamp" in seg_table.column_names:
+                    ts_idx = seg_table.schema.get_field_index("timestamp")
+                    recomputed_ts = np.arange(seg_len, dtype=np.float64) / float(source_meta.fps)
+                    seg_table = seg_table.set_column(
+                        ts_idx,
+                        "timestamp",
+                        pa.array(recomputed_ts, type=seg_table.schema.field("timestamp").type),
+                    )
 
-            # Keep visual keys in stats for downstream compatibility.
-            for key in visual_keys:
-                if key in source_episode_stats:
-                    source_key_stats = cast(dict[str, np.ndarray], source_episode_stats[key])
-                    copied = {metric: np.array(val, copy=True) for metric, val in source_key_stats.items()}
-                    if "count" in copied:
-                        copied["count"] = np.array([seg_len], dtype=np.int64)
-                    episode_stats[key] = copied
+                # For image-based datasets, copy only the segment frames and rewrite image references.
+                for image_key in image_keys:
+                    if image_key not in seg_table.column_names:
+                        continue
+                    col_idx = seg_table.schema.get_field_index(image_key)
+                    image_cells = seg_table.column(image_key).to_pylist()
+                    rewritten = _copy_segment_images_and_rewrite_column(
+                        image_cells=image_cells,
+                        input_root=input_root,
+                        output_root=output_root,
+                        image_key=image_key,
+                        output_episode_index=output_episode_index,
+                        source_episode_index=episode_id,
+                        source_segment_start=start,
+                    )
+                    seg_table = seg_table.set_column(
+                        col_idx, image_key, pa.array(rewritten, type=seg_table.schema.field(image_key).type)
+                    )
 
-            write_episode_stats(output_episode_index, episode_stats, output_root)
-
-            # Copy and trim source videos for this segment, if any.
-            for video_key in source_meta.video_keys:
-                src_video_path = input_root / source_meta.get_video_file_path(episode_id, video_key)
-                if not src_video_path.is_file():
-                    raise ValueError(f"Missing source video for key '{video_key}': {src_video_path}")
-                dst_video_path = output_root / video_path_template_str.format(
+                episode_chunk = output_episode_index // chunks_size
+                output_parquet_path = output_root / source_meta.data_path.format(
                     episode_chunk=episode_chunk,
-                    video_key=video_key,
                     episode_index=output_episode_index,
                 )
-                dst_video_path.parent.mkdir(parents=True, exist_ok=True)
-                _trim_video_segment(src_video_path, dst_video_path, start, end)
+                output_parquet_path.parent.mkdir(parents=True, exist_ok=True)
+                pq.write_table(seg_table, output_parquet_path)
 
-            global_index_offset += seg_len
-            total_frames += seg_len
-            output_episode_index += 1
+                # Build tasks list for this segment from task_index values present in rows.
+                task_indices = seg_table.column("task_index").to_pylist()
+                seen_task_indices = set()
+                episode_tasks = []
+                for task_index in task_indices:
+                    if task_index in seen_task_indices:
+                        continue
+                    seen_task_indices.add(task_index)
+                    episode_tasks.append(source_meta.tasks[int(task_index)])
+
+                output_episodes.append(
+                    {
+                        "episode_index": output_episode_index,
+                        "tasks": episode_tasks,
+                        "length": seg_len,
+                    }
+                )
+
+                stats_features = {
+                    key: feature
+                    for key, feature in source_meta.features.items()
+                    if feature["dtype"] not in ["image", "video", "string"] and key in seg_table.column_names
+                }
+                stats_data: dict[str, list[str] | np.ndarray] = {
+                    key: _to_numpy_for_stats(seg_table.column(key)) for key in stats_features
+                }
+                episode_stats = compute_episode_stats(stats_data, stats_features)
+
+                # Keep visual keys in stats for downstream compatibility.
+                for key in visual_keys:
+                    if key in source_episode_stats:
+                        source_key_stats = cast(dict[str, np.ndarray], source_episode_stats[key])
+                        copied = {
+                            metric: np.array(val, copy=True) for metric, val in source_key_stats.items()
+                        }
+                        if "count" in copied:
+                            copied["count"] = np.array([seg_len], dtype=np.int64)
+                        episode_stats[key] = copied
+
+                write_episode_stats(output_episode_index, episode_stats, output_root)
+
+                # Defer ffmpeg trims — run in parallel after all parquet/stats are written.
+                for video_key in source_meta.video_keys:
+                    src_video_path = input_root / source_meta.get_video_file_path(episode_id, video_key)
+                    if not src_video_path.is_file():
+                        raise ValueError(f"Missing source video for key '{video_key}': {src_video_path}")
+                    dst_video_path = output_root / video_path_template_str.format(
+                        episode_chunk=episode_chunk,
+                        video_key=video_key,
+                        episode_index=output_episode_index,
+                    )
+                    dst_video_path.parent.mkdir(parents=True, exist_ok=True)
+                    ffmpeg_jobs.append((src_video_path, dst_video_path, start, end))
+
+                global_index_offset += seg_len
+                output_episode_index += 1
+                pbar.update(seg_len)
+
+    if ffmpeg_jobs:
+        n_workers = _ffmpeg_trim_max_workers(ffmpeg_max_workers)
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            futures = [pool.submit(_trim_video_segment, *job) for job in ffmpeg_jobs]
+            try:
+                for fut in tqdm(
+                    as_completed(futures),
+                    total=len(futures),
+                    desc=f"Trimming videos ({n_workers} workers)",
+                    unit="clip",
+                ):
+                    fut.result()
+            except BaseException:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
 
     for episode in output_episodes:
         append_jsonlines(episode, output_root / EPISODES_PATH)
@@ -479,7 +589,7 @@ def segment_dataset(
     info = deepcopy(source_meta.info)
     info["codebase_version"] = CODEBASE_VERSION
     info["total_episodes"] = total_episodes
-    info["total_frames"] = total_frames
+    info["total_frames"] = total_frames_to_process
     info["total_chunks"] = int(math.ceil(total_episodes / chunks_size)) if total_episodes > 0 else 0
     info["total_videos"] = total_episodes * len(source_meta.video_keys)
     info["splits"] = {"train": f"0:{total_episodes}"}
@@ -494,6 +604,7 @@ def main() -> None:
         input_root=args.input_root,
         output_root=args.output_root,
         segments_by_episode=segments_by_episode,
+        ffmpeg_max_workers=args.ffmpeg_max_workers,
     )
 
 

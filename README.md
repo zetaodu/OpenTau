@@ -29,6 +29,7 @@ Whether you use the official OpenPi codebase or LeRobot’s reimplementation, yo
 - Discrete actions for fast VLM convergence in $\pi_{0.5}$
 - Knowledge insulation between the VLM backbone and the action expert
 - Dropout in the VLM to reduce overfitting
+- Authentic $\pi_{0.6}$ policy with a Gemma 3 4B backbone, 448×448 vision, and 5-step flow matching
 - A reinforcement learning pipeline described in $\pi^*_{0.6}$
 - And more...
 
@@ -45,8 +46,10 @@ OpenTau ($\tau$) is a tool developed by *[Tensor][1]* to bridge this gap, and we
 |                       Visualize dataset with URDF models |            ❌            |                ❌                 |      ✅      |
 |            Simulation Environments for Evaluating Models |            ❌            |                ✅                 |      ✅      |
 |                 Create Validation Splits During Training |            ❌            |                ❌                 |      ✅      |
+|    Drop-in Training Profiler & Unused-Param Auditor      |            ❌            |                ❌                 |      ✅      |
 |    $\pi^{*}_{0.6}$ style Reinforcement Learning Pipeline |            ❌            |                ❌                 |      ✅      |
-|                        Post-training on Human Data (Beta)|            ❌            |                ❌                 |      ✅      |
+|                               Post-training on Human Data|            ❌            |                ❌                 |      ✅      |
+|            Authentic $\pi_{0.6}$ Policy (Gemma 3 4B backbone, 448×448 vision) |       ❌            |                ❌                 |      ✅      |
 |                                                Framework |      Jax / PyTorch       |             PyTorch               |   PyTorch    |
 
 ## Quick Start
@@ -59,13 +62,42 @@ For using local notebooks to train and evaluate models, find the notebooks at [n
 
 For using the Google Colab notebooks to train and evaluate models, find the colab notebooks here: [pi05_training](https://colab.research.google.com/drive/1DeU0lNnEzs1KHo0Nkgh4YKBr-xu9moBM?usp=sharing) and [pi05_evaluation_only](https://colab.research.google.com/drive/1U_AyuH9WYMT4anEWvsOtIT7g01jA0WGm?usp=sharing) respectively.
 
+To spin up a $\pi_{0.6}$ training run, start from [configs/examples/pi06_training_config.json](https://github.com/TensorAuto/OpenTau/blob/main/configs/examples/pi06_training_config.json). The policy is selected by setting `"type": "pi06"` and differs from $\pi_{0.5}$ in its Gemma 3 4B backbone, 448×448 image resolution, ~860M-parameter action expert, and 5-step flow-matching default.
+
+## Training Diagnostics
+
+OpenTau ships three drop-in scripts under `src/opentau/scripts/` to help you figure out where a training run is spending its time. Each reads the same `TrainPipelineConfig` as `opentau-train`, so they reproduce your exact model / dataset / batch size — no reconfiguration needed.
+
+| Script | What it answers |
+|---|---|
+| [`profile_step.py`](https://github.com/TensorAuto/OpenTau/blob/main/src/opentau/scripts/profile_step.py) | Where does each training step's wall-clock go? (forward / backward / optimizer / sync phases, with mean / median / p95) |
+| [`profile_dataloader.py`](https://github.com/TensorAuto/OpenTau/blob/main/src/opentau/scripts/profile_dataloader.py) | Is the dataloader keeping up with the GPUs? (pure input-pipeline ceiling, no model, no collective) |
+| [`find_unused_params.py`](https://github.com/TensorAuto/OpenTau/blob/main/src/opentau/scripts/find_unused_params.py) | Are any parameters dead? (lists params DDP would refuse to sync with `find_unused_parameters=False`) |
+
+A one-command example — see where your training time is going:
+
+```bash
+accelerate launch \
+    --config_file configs/examples/accelerate_ddp_config.yaml \
+    src/opentau/scripts/profile_step.py \
+    --config_path=<your_training_config.json>
+```
+
+Full tutorial with annotated example output and env-var knobs: [docs/tutorials/benchmarking](https://opentau.readthedocs.io/en/latest/tutorials/benchmarking.html). A worked example investigation that used these tools to find and fix a 2.9× throughput regression is tracked in [issue #177](https://github.com/TensorAuto/OpenTau/issues/177).
+
 ## Checkpoints
 We provide fully functioning $\pi_{0.5}$ checkpoints trained with high success rates. We plan to release more models in the near future.
 
 | Model Checkpoint              | Description                                                                                                   | Success Rate (%)                                                   |
 |-------------------------------|---------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------|
+| [TensorAuto/Robocasa_navigatekitchen][12] | A $\pi_{0.5}$ model checkpoint trained on Navigate to Kitchen objects task on Robocasa. | 97%                                                             |
+| [TensorAuto/Robocasa_Closeupdown][11] | A $\pi_{0.5}$ model checkpoint trained on Close Oven, Close Toaster and Close Dishwasher on Robocasa. | Close Oven : 90% <br> Close Toaster : 70% <br> Close Dishwasher : 90%                                                             |
+| [TensorAuto/TensorAuto/robocasa_Closesideways][10]| A $\pi_{0.5}$ model checkpoint trained on Close Microwave, Close Cabinet and Close Fridge on Robocasa. | Close Microwave : 97% <br> Close Cabinet : 65% <br> Close Fridge : 80%                                                             |
+| [TensorAuto/pi05_libero_continuous_state][9]   | A $\pi_{0.5}$ model checkpoint trained on Libero dataset with continuous states (projecting raw proprioceptive states to models latent dimension). | 92%                                                         |
+| [TensorAuto/moka_pot_libero_sft][6] <br> [TensorAuto/moka_pot_RECAP_R0][7] <br> [TensorAuto/moka_pot_RECAP_R1][8]   | A $\pi_{0}$ RECAP model checkpoint trained on moka pot task on libero. | 83% <br> 89% <br> 90%                                                             |
 | [TensorAuto/tPi0.5-libero][2] | A $\pi_{0.5}$ model checkpoint trained on the LIBERO dataset with discrete actions and knowledge insulation.  | 98.4% (10) <br> 97.6% (Goal) <br> 100% (Object) <br> 98% (Spatial) |
 | [TensorAuto/pi05_base][5]     | A $\pi_{0.5}$ model checkpoint converted from the official openpi checkpoint, with language embeddings added. | N/A                                                                |
+| $\pi_{0.6}$ checkpoints       | Coming soon — the `pi06` policy is implemented and ready to train from scratch; first TensorAuto-published checkpoint will appear here once released. | N/A |
 | More coming soon...           |                                                                                                               |                                                                    |
 
 ## Acknowledgements
@@ -77,3 +109,10 @@ This project builds on the $\pi$ series of [papers][3] and many other open-sourc
 [3]:	https://www.pi.website/blog
 [4]:	https://huggingface.co/lerobot
 [5]:    https://huggingface.co/TensorAuto/pi05_base
+[6]: https://huggingface.co/TensorAuto/moka_pot_libero_sft
+[7]: https://huggingface.co/TensorAuto/moka_pot_RECAP_R0
+[8]: https://huggingface.co/TensorAuto/moka_pot_RECAP_R1
+[9]: https://huggingface.co/TensorAuto/pi05_libero_continuous_state
+[10]: https://huggingface.co/TensorAuto/robocasa_Closesideways
+[11]: https://huggingface.co/TensorAuto/Robocasa_Closeupdown
+[12]: https://huggingface.co/TensorAuto/Robocasa_navigatekitchen

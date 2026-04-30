@@ -433,6 +433,15 @@ class PI0Policy(PreTrainedPolicy):
             in_episode_bound = ~actions_is_pad
             losses = losses * in_episode_bound.unsqueeze(-1)
 
+        if self.config.use_awr:
+            # weight loss based on exponent of advantage. Also clamp at awr_max_weight.
+            losses = losses * rearrange(
+                torch.min(
+                    torch.exp(batch["advantage"].to(dtype=torch.float32)),
+                    torch.tensor(self.config.awr_max_weight, device=losses.device),
+                ),
+                "b -> b 1 1",
+            )
         # Remove padding
         losses = losses[:, :, : self.config.max_action_dim]
 
@@ -518,8 +527,12 @@ class PI0Policy(PreTrainedPolicy):
             if self.config.advantage == "on":  # always add positive advantage
                 tasks[idx] = f"{task}Advantage: positive\n"
             elif self.config.advantage == "use":  # add advantage based on threshold
-                adv = batch["advantage"][idx] >= self.config.advantage_threshold
-                adv = "positive" if adv else "negative"
+                # to handle the inference case where advantage is not present in the batch and advantage is always set to positive
+                if "advantage" not in batch:
+                    adv = "positive"
+                else:
+                    adv = batch["advantage"][idx] >= self.config.advantage_threshold
+                    adv = "positive" if adv else "negative"
                 tasks[idx] = f"{task}Advantage: {adv}\n"
 
         tokenized_prompt = self.language_tokenizer.__call__(
@@ -569,14 +582,10 @@ class PI0FlowMatching(nn.Module):
         super().__init__()
         self.config = config
 
-        load_pretrained_paligemma = (
-            self.config.init_strategy == "expert_only_he_init"
-        )  # only load pretrained paligemma if we are He-initializing the expert only
         paligemma_with_export_config = PaliGemmaWithExpertConfig(
             freeze_vision_encoder=self.config.freeze_vision_encoder,
             train_expert_only=self.config.train_expert_only,
             attention_implementation=self.config.attention_implementation,
-            load_pretrained_paligemma=load_pretrained_paligemma,
             dropout=self.config.dropout,
         )
         self.paligemma_with_expert = PaliGemmaWithExpertModel(paligemma_with_export_config)
@@ -591,39 +600,10 @@ class PI0FlowMatching(nn.Module):
 
         self.set_requires_grad()
 
-        self._init_model()
-
     def set_requires_grad(self) -> None:
         """Sets the requires_grad attribute for state projection parameters."""
         for params in self.state_proj.parameters():
             params.requires_grad = self.config.train_state_proj
-
-    def _init_weights(self, module: nn.Module) -> None:
-        """Initialize weights using He (Kaiming) initialization.
-
-        Args:
-            module: The module to initialize.
-        """
-        if isinstance(module, nn.Linear):
-            nn.init.kaiming_normal_(module.weight, mode="fan_out", nonlinearity="relu")
-            if module.bias is not None:
-                nn.init.zeros_(module.bias)
-        elif isinstance(module, nn.LayerNorm):
-            nn.init.ones_(module.weight)
-            nn.init.zeros_(module.bias)
-
-    def _init_model(self) -> None:
-        """Initialize the model weights based on the configuration."""
-        if self.config.init_strategy == "no_init":
-            return
-        elif self.config.init_strategy == "full_he_init":
-            for m in self.modules():
-                self._init_weights(m)
-        elif self.config.init_strategy == "expert_only_he_init":
-            for m in self.paligemma_with_expert.gemma_expert.modules():
-                self._init_weights(m)
-        else:
-            raise ValueError(f"Invalid init strategy: {self.config.init_strategy}")
 
     def sample_noise(self, shape: tuple[int, ...], device: torch.device | str) -> Tensor:
         """Samples Gaussian noise.

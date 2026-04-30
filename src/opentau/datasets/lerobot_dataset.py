@@ -82,7 +82,9 @@ Example:
 """
 
 import contextlib
+import copy
 import functools
+import json
 import logging
 import math
 import shutil
@@ -100,7 +102,7 @@ import torch.nn.functional as F  # noqa: N812
 import torch.utils
 from datasets import concatenate_datasets, load_dataset
 from einops import rearrange
-from huggingface_hub import HfApi, snapshot_download
+from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 from huggingface_hub.constants import REPOCARD_NAME
 from huggingface_hub.errors import RevisionNotFoundError
 
@@ -114,6 +116,8 @@ from opentau.datasets.utils import (
     DEFAULT_IMAGE_PATH,
     INFO_PATH,
     TASKS_PATH,
+    DeltaTimestampInfo,
+    DeltaTimestampParam,
     append_jsonlines,
     backward_compatible_episodes_stats,
     check_timestamps_sync,
@@ -145,6 +149,7 @@ from opentau.datasets.video_utils import (
     encode_video_frames,
     get_safe_default_codec,
     get_video_info,
+    resample_and_trim_video,
 )
 from opentau.policies.value.configuration_value import ValueConfig
 from opentau.policies.value.reward import (
@@ -206,6 +211,11 @@ def retry_random_on_failure(f):
 
 CODEBASE_VERSION = "v2.1"
 
+# Set of repo_ids for which we've already emitted the "missing control_mode" warning.
+# Keyed at module level so duplicates are suppressed across multiple LeRobotDataset
+# instances within a single process (e.g., train + val constructed for the same repo).
+_CONTROL_MODE_WARNED: set[str] = set()
+
 
 class DatasetMetadata:
     """Base class for dataset metadata containing info and statistics.
@@ -216,7 +226,7 @@ class DatasetMetadata:
         repo_id: Repository ID of the dataset (set by subclasses).
     """
 
-    def __init__(self, *, info: dict = None, stats: dict = None):
+    def __init__(self, *, info: dict | None = None, stats: dict | None = None):
         self.info = info or {"features": {}}
         self.stats = stats or {}
 
@@ -226,7 +236,7 @@ class DatasetMetadata:
                     self.stats[feature_name][metric] = np.array(self.stats[feature_name][metric])
                 # TODO: check stats[feature_name][metric].shape is broadcastable with features[feature_name]["shape"]
 
-        self.repo_id = None
+        self.repo_id: str | None = None
 
     @property
     def features(self) -> dict[str, dict]:
@@ -344,12 +354,14 @@ class LeRobotDatasetMetadata(DatasetMetadata):
         Loads info, tasks, episodes, statistics, and advantages from the
         dataset root directory. Handles version compatibility checks.
         """
+        assert self.repo_id is not None
         self.info = load_info(self.root)
         check_version_compatibility(self.repo_id, self._version, CODEBASE_VERSION)
         self.tasks, self.task_to_task_index = load_tasks(self.root)
         self.episodes = load_episodes(self.root)
         if self._version < packaging.version.parse("v2.1"):
             self.stats = load_stats(self.root)
+            assert self.stats is not None
             self.episodes_stats = backward_compatible_episodes_stats(self.stats, self.episodes)
         else:
             self.episodes_stats = load_episodes_stats(self.root)
@@ -362,6 +374,7 @@ class LeRobotDatasetMetadata(DatasetMetadata):
         allow_patterns: list[str] | str | None = None,
         ignore_patterns: list[str] | str | None = None,
     ) -> None:
+        assert self.repo_id is not None
         snapshot_download(
             self.repo_id,
             repo_type="dataset",
@@ -400,6 +413,7 @@ class LeRobotDatasetMetadata(DatasetMetadata):
             Path to the video file for the episode.
         """
         ep_chunk = self.get_episode_chunk(ep_index)
+        assert self.video_path is not None
         fpath = self.video_path.format(episode_chunk=ep_chunk, video_key=vid_key, episode_index=ep_index)
         return Path(fpath)
 
@@ -430,6 +444,11 @@ class LeRobotDatasetMetadata(DatasetMetadata):
     def robot_type(self) -> str | None:
         """Robot type used in recording this dataset."""
         return self.info["robot_type"]
+
+    @property
+    def control_mode(self) -> str:
+        """Control-mode label from info.json. Defaults to 'unknown' when absent."""
+        return self.info.get("control_mode", "unknown")
 
     @property
     def fps(self) -> int:
@@ -519,14 +538,24 @@ class LeRobotDatasetMetadata(DatasetMetadata):
         self.stats = aggregate_stats([self.stats, episode_stats]) if self.stats else episode_stats
         write_episode_stats(episode_index, episode_stats, self.root)
 
-    def update_video_info(self) -> None:
-        """
-        Warning: this function writes info from first episode videos, implicitly assuming that all videos have
-        been encoded the same way. Also, this means it assumes the first episode exists.
+    def update_video_info(self, skip_keys: set[str] | None = None) -> None:
+        """Update video metadata from the first episode's video files.
+
+        Warning: this function writes info from first episode videos, implicitly
+        assuming that all videos have been encoded the same way. Also, this means
+        it assumes the first episode exists.
+
+        Args:
+            skip_keys: Optional set of video keys to skip (e.g. deferred video
+                keys whose files don't exist yet).
         """
         for key in self.video_keys:
+            if skip_keys and key in skip_keys:
+                continue
             if not self.features[key].get("info", None):
                 video_path = self.root / self.get_video_file_path(ep_index=0, vid_key=key)
+                if not video_path.is_file():
+                    continue
                 self.info["features"][key]["info"] = get_video_info(video_path)
 
     def __repr__(self):
@@ -603,8 +632,6 @@ class BaseDataset(torch.utils.data.Dataset):
     Subclasses must implement:
         - `_get_feature_mapping_key()`: Returns the key used for feature name
           mapping (e.g., "lerobot/aloha_mobile_cabinet")
-        - `_separate_image_in_time()`: Separates temporal image sequences into
-          individual frames
 
     Attributes:
         resolution: Target image resolution (height, width).
@@ -618,8 +645,6 @@ class BaseDataset(torch.utils.data.Dataset):
             >>> class MyDataset(BaseDataset):
             ...     def _get_feature_mapping_key(self):
             ...         return "my-dataset"
-            ...     def _separate_image_in_time(self, item):
-            ...         pass  # No temporal separation needed
     """
 
     def __init__(self, cfg: TrainPipelineConfig):
@@ -630,40 +655,98 @@ class BaseDataset(torch.utils.data.Dataset):
         self.max_state_dim = cfg.max_state_dim  # maximum dimension of the state vector
         self.max_action_dim = cfg.max_action_dim  # maximum dimension of the action vector
         self.action_chunk = cfg.action_chunk  # number of actions to be processed in a chunk
+        dm = cfg.dataset_mixture
+        self.n_obs_history = dm.n_obs_history if dm else None
+        # Optional-key dropout probabilities (all default to 0 when no mixture config is
+        # provided, preserving legacy/VQA paths that don't use these keys).
+        self.history_state_drop_prob = dm.history_state_drop_prob if dm else 0.0
+        self.subgoal_drop_prob = dm.subgoal_drop_prob if dm else 0.0
+        self.subgoal_end_of_segment_prob = dm.subgoal_end_of_segment_prob if dm else 0.0
+        self.response_drop_prob = dm.response_drop_prob if dm else 0.0
+        self.metadata_drop_all_prob = dm.metadata_drop_all_prob if dm else 0.0
+        self.metadata_drop_each_prob = dm.metadata_drop_each_prob if dm else 0.0
+        # Whether the above drop rolls actually fire. `make_dataset` flips this
+        # off on the validation subset (unless `val_enable_optional_key_dropout`
+        # is set). Subgoal *frame* selection (end-of-segment vs. uniform window)
+        # stays random either way — this flag only gates masking/zero-fill.
+        self.enable_optional_key_dropout = True
+
+    def shallow_copy_with_dropout(self, *, enable_dropout: bool) -> "BaseDataset":
+        """Return a shallow copy that only diverges in ``enable_optional_key_dropout``.
+
+        Used by :func:`opentau.datasets.factory.make_dataset` to give the
+        validation subset its own dataset instance so dropout can be toggled
+        independently of the training subset. The copy shares ``meta``,
+        ``hf_dataset``, ``episode_data_index``, cached segment tables, and
+        every other instance attribute by reference — only
+        ``enable_optional_key_dropout`` diverges. If a future refactor adds an
+        instance attribute that needs to diverge between train and val, it
+        must be set here too.
+        """
+        clone = copy.copy(self)
+        clone.enable_optional_key_dropout = enable_dropout
+        return clone
 
     @abstractmethod
     def _get_feature_mapping_key(self) -> str:
         r"""Returns the key used for feature mapping"""
         pass
 
-    @abstractmethod
-    def _separate_image_in_time(self, item: dict):
-        r"""Some keys correspond to 2 images, where the first is image at current timestamp and the second is the image
-        from some time ago. We separate these 2 images into different keys by modifying the `item` dictionary.
-        For example, {"image_key": torch.zeros(2, 3, 224, 224), "image_key_is_pad": [False, True] } will become
-        {
-            "image_key": torch.zeros(3, 224, 224),
-            "image_key_local": torch.zeros(3, 224, 224),
-            "image_key_is_pad: False,
-            "image_key_local_is_pad": True,
-        }.
-        """
-        raise NotImplementedError
+    def _assert_image_in_unit_range(
+        self, img: torch.Tensor, *, name: str, expect_temporal: bool | None = None
+    ) -> None:
+        """Assert an image tensor has the expected rank, 3-channel, and [0, 1] range.
 
-    def _standardize_images(self, item, standard_item, n_cams, is_local) -> list[bool]:
+        By default, the expected shape follows ``self.n_obs_history``: rank-3
+        ``(3, H, W)`` when None, rank-4 ``(T, 3, H, W)`` otherwise. Pass
+        ``expect_temporal`` explicitly to override — e.g. subgoals are always
+        single-frame targets regardless of observation history.
+
+        Args:
+            img: Image tensor to validate.
+            name: Human-readable key name for the error message.
+            expect_temporal: If ``None``, defers to ``self.n_obs_history``. If
+                ``True`` force-expects ``(T, 3, H, W)``. If ``False`` force-expects
+                ``(3, H, W)``.
+        """
+        if expect_temporal is None:
+            expect_temporal = self.n_obs_history is not None
+        if expect_temporal:
+            expected_ndim = 4
+            expected_c_dim = 1
+            shape_desc = "(T, 3, H, W)"
+        else:
+            expected_ndim = 3
+            expected_c_dim = 0
+            shape_desc = "(3, H, W)"
+        assert (
+            len(img.shape) == expected_ndim
+            and img.shape[expected_c_dim] == 3
+            and img.min() >= 0.0 - 1e-6
+            and img.max() <= 1.0 + 1e-6
+        ), (
+            f"Expected image {name} to have shape {shape_desc} with values in [0, 1], "
+            f"Got shape {img.shape}, "
+            f"min={img.min()}, max={img.max()}, "
+            f"self={self._get_feature_mapping_key()}."
+        )
+
+    def _standardize_images(self, item, standard_item, n_cams) -> list[bool]:
         """Standardize image features to a common format.
 
         Resizes images to the target resolution with padding, and tracks
-        which images are padded.
+        which camera slots are padded (absent cameras).
+
+        When ``self.n_obs_history`` is set, camera tensors have shape
+        ``(T, C, H, W)`` and each frame is resized individually.
 
         Args:
             item: Input item dictionary with original image keys.
             standard_item: Output dictionary to populate with standardized images.
             n_cams: Number of cameras to process.
-            is_local: Whether processing local (past) images.
 
         Returns:
-            List of boolean values indicating which images are padded.
+            List of boolean values indicating which camera slots are padded.
         """
         name_map = DATA_FEATURES_NAME_MAPPING[self._get_feature_mapping_key()]
         image_is_pad = []
@@ -672,8 +755,20 @@ class BaseDataset(torch.utils.data.Dataset):
             key = name_map.get(std_key)
 
             if key is None:
-                standard_item[std_key] = torch.zeros((3, *self.resolution))
+                if self.n_obs_history is not None:
+                    standard_item[std_key] = torch.zeros((self.n_obs_history, 3, *self.resolution))
+                else:
+                    standard_item[std_key] = torch.zeros((3, *self.resolution))
                 image_is_pad.append(True)
+            elif self.n_obs_history is not None:
+                standard_item[std_key] = self.resize_with_pad(
+                    item[key], self.resolution[1], self.resolution[0], pad_value=0
+                )
+                # Per-frame temporal padding info (from clamped episode boundaries) is
+                # tracked by obs_history_is_pad on the state side. Camera _is_pad only
+                # indicates whether the entire camera slot is absent, so we always mark
+                # a present camera as not padded regardless of frame-level clamping.
+                image_is_pad.append(False)
             else:
                 standard_item[std_key] = self.resize_with_pad(
                     item[key],
@@ -682,18 +777,8 @@ class BaseDataset(torch.utils.data.Dataset):
                     pad_value=0,
                 )
                 image_is_pad.append(item.get(key + "_is_pad", torch.tensor(False)).item())
-            assert (
-                len(standard_item[std_key].shape) == 3
-                and standard_item[std_key].shape[0] == 3
-                and standard_item[std_key].min() >= 0.0 - 1e-6  # bfloat16 results in precision loss
-                and standard_item[std_key].max() <= 1.0 + 1e-6  # bfloat16 results in precision loss
-            ), (
-                f"Expected image {std_key} to have shape (3, H, W) with values in [0, 1], "
-                f"Got shape {standard_item[std_key].shape}, "
-                f"min={standard_item[std_key].min()}, "
-                f"max={standard_item[std_key].max()}, "
-                f"self={self._get_feature_mapping_key()}."
-            )
+
+            self._assert_image_in_unit_range(standard_item[std_key], name=std_key)
 
         return image_is_pad
 
@@ -710,13 +795,12 @@ class BaseDataset(torch.utils.data.Dataset):
             Dictionary with standardized feature names and formats.
         """
         name_map = DATA_FEATURES_NAME_MAPPING[self._get_feature_mapping_key()]
-        self._separate_image_in_time(item)
 
         standard_item = {}
-        img_is_pad = self._standardize_images(item, standard_item, self.num_cams, False)
+        img_is_pad = self._standardize_images(item, standard_item, self.num_cams)
 
         for new_key, key in name_map.items():
-            if new_key.startswith("camera"):
+            if "camera" in new_key:
                 continue
             standard_item[new_key] = item[key]
 
@@ -727,12 +811,136 @@ class BaseDataset(torch.utils.data.Dataset):
         standard_item["img_is_pad"] = torch.tensor(img_is_pad, dtype=torch.bool)
         standard_item["action_is_pad"] = item[name_map["actions"] + "_is_pad"]
 
+        state_raw_key = name_map.get("state")
+        state_pad_key = f"{state_raw_key}_is_pad" if state_raw_key else None
+        if state_pad_key and state_pad_key in item:
+            standard_item["obs_history_is_pad"] = item[state_pad_key]
+        elif self.n_obs_history is not None:
+            standard_item["obs_history_is_pad"] = torch.zeros(self.n_obs_history, dtype=torch.bool)
+        else:
+            standard_item["obs_history_is_pad"] = torch.tensor([False], dtype=torch.bool)
+
+        # Emit optional keys (memory, next_memory, speed, mistake, quality,
+        # robot_type, control_mode, subgoalK) with their _is_pad siblings,
+        # applying training-time dropout rolls.
+        self._emit_optional_keys(item, standard_item)
+
         # cast all tensors in standard_item to bfloat16
         for key, value in standard_item.items():
             if isinstance(value, torch.Tensor) and value.dtype.is_floating_point:
                 standard_item[key] = value.to(dtype=torch.bfloat16)
 
         return standard_item
+
+    def _emit_optional_keys(self, item: dict, standard_item: dict) -> None:
+        """Emit optional memory/subgoal/metadata keys with training-time dropout.
+
+        All emitted keys are always present (zero/empty-filled when absent or
+        masked). Numeric / image keys come with a parallel ``{key}_is_pad``
+        bool; string keys (``response``, ``memory``, ``next_memory``,
+        ``robot_type``, ``control_mode``) use the empty string itself as the
+        pad signal — a consumer seeing ``""`` can assume the field was
+        unavailable or was masked this step.
+
+        Dropout order:
+            1. ``history_state_drop_prob``: zero ``state`` and historical camera
+               frames; mark ``obs_history_is_pad`` all True.
+            2. ``subgoal_drop_prob``: zero every ``subgoalK`` and set the
+               single ``subgoal_is_pad`` flag to True (subgoals are all-or-none).
+            3. ``response_drop_prob``: only when subgoals were NOT dropped, mask
+               ``response`` to the empty string.
+            4. ``metadata_drop_all_prob``: mask {speed, mistake, quality,
+               robot_type, control_mode} together. If this didn't fire,
+               ``metadata_drop_each_prob`` rolls independently for each field.
+
+        Dropout rolls use the default torch RNG (auto-seeded per worker).
+
+        Args:
+            item: Raw item dict (may include ``memory_raw``, ``next_memory_raw``,
+                ``speed_raw``, ``mistake_raw``, ``quality_raw``, and
+                ``subgoalK_raw`` tensors for K in ``[0, num_cams)``). Missing
+                numeric/image entries produce zero + ``_is_pad=True``. Missing
+                string entries produce the empty string.
+            standard_item: Output dict populated by :meth:`_to_standard_data_format`.
+                Mutated in place.
+        """
+
+        # When dropout is disabled (e.g. the validation subset), every drop
+        # roll is suppressed but subgoal *frame* selection upstream stays
+        # random. We do this by treating each drop roll as a Bernoulli that
+        # always returns False.
+        def _roll(prob: float) -> bool:
+            if not self.enable_optional_key_dropout:
+                return False
+            return bool(torch.rand(()) < prob)
+
+        # (1) History + observation.state drop.
+        drop_hist = _roll(self.history_state_drop_prob)
+        if drop_hist:
+            standard_item["state"] = torch.zeros_like(standard_item["state"])
+            if self.n_obs_history is not None:
+                standard_item["obs_history_is_pad"] = torch.ones(self.n_obs_history, dtype=torch.bool)
+                if self.n_obs_history > 1:
+                    for k in range(self.num_cams):
+                        cam_key = f"camera{k}"
+                        if cam_key in standard_item:
+                            standard_item[cam_key][:-1] = 0
+            else:
+                standard_item["obs_history_is_pad"] = torch.tensor([True], dtype=torch.bool)
+
+        # (2) Subgoal drop. A single ``subgoal_is_pad`` flag covers every slot
+        # because subgoals are either all present (annotated and not dropped)
+        # or all missing (legacy / `_load_subgoal_frames` decided to drop).
+        # The drop roll itself lives in ``_load_subgoal_frames`` so a dropped
+        # subgoal skips video decoding entirely — here we just detect absence.
+        pad_subgoals = not all(item.get(f"subgoal{k}_raw") is not None for k in range(self.num_cams))
+        for k in range(self.num_cams):
+            out_key = f"subgoal{k}"
+            if pad_subgoals:
+                standard_item[out_key] = torch.zeros((3, *self.resolution))
+            else:
+                standard_item[out_key] = self.resize_with_pad(
+                    item[f"subgoal{k}_raw"],
+                    self.resolution[1],
+                    self.resolution[0],
+                    pad_value=0,
+                )
+            # Subgoals are always single-frame regardless of n_obs_history.
+            self._assert_image_in_unit_range(standard_item[out_key], name=out_key, expect_temporal=False)
+        standard_item["subgoal_is_pad"] = torch.tensor(pad_subgoals)
+
+        # (3) Response drop — only rolled when subgoals are actually present
+        # (dropping both would remove the primary task signal at once). No
+        # separate ``response_is_pad`` flag: an empty string IS the pad signal.
+        if not pad_subgoals and _roll(self.response_drop_prob):
+            standard_item["response"] = ""
+
+        # (4) Memory pass-through (no drop probability). No separate pad flag —
+        # consumers treat an empty string as "no memory available".
+        memory_raw = item.get("memory_raw")
+        standard_item["memory"] = memory_raw if isinstance(memory_raw, str) else ""
+        next_memory_raw = item.get("next_memory_raw")
+        standard_item["next_memory"] = next_memory_raw if isinstance(next_memory_raw, str) else ""
+
+        # (5) Metadata drops: numeric fields get a _is_pad flag; string
+        # identifier fields use "" as the pad signal (no separate flag).
+        drop_meta_all = _roll(self.metadata_drop_all_prob)
+        for key, dtype in (("speed", torch.long), ("mistake", torch.bool), ("quality", torch.long)):
+            raw_key = f"{key}_raw"
+            raw = item.get(raw_key)
+            drop_this = drop_meta_all or _roll(self.metadata_drop_each_prob)
+            if raw is None or drop_this:
+                zero = False if dtype is torch.bool else 0
+                standard_item[key] = torch.tensor(zero, dtype=dtype)
+                standard_item[f"{key}_is_pad"] = torch.tensor(True)
+            else:
+                value = bool(raw) if dtype is torch.bool else int(raw)
+                standard_item[key] = torch.tensor(value, dtype=dtype)
+                standard_item[f"{key}_is_pad"] = torch.tensor(False)
+        for key in ("robot_type", "control_mode"):
+            val = self.meta.info.get(key) or ""
+            drop_this = drop_meta_all or _roll(self.metadata_drop_each_prob)
+            standard_item[key] = "" if drop_this else val
 
     def resize_with_pad(self, img, width, height, pad_value=0) -> torch.Tensor:
         """Resize an image to target dimensions with padding.
@@ -741,21 +949,23 @@ class BaseDataset(torch.utils.data.Dataset):
         then pads on the left and top to reach exact target size.
 
         Args:
-            img: Input image tensor of shape (C, H, W).
+            img: Input image tensor of shape (C, H, W) or (T, C, H, W).
             width: Target width.
             height: Target height.
             pad_value: Value to use for padding. Defaults to 0.
 
         Returns:
-            Resized and padded image tensor of shape (C, height, width).
+            Resized and padded image tensor of shape (C, height, width) or
+            (T, C, height, width), matching the input rank.
 
         Raises:
-            ValueError: If input image doesn't have 4 dimensions when reshaped.
+            ValueError: If input is not 3D or 4D.
         """
-        # assume no-op when width height fits already
-        img = rearrange(img, "c h w -> 1 c h w")
+        batched = img.ndim == 4
+        if not batched:
+            img = img.unsqueeze(0)
         if img.ndim != 4:
-            raise ValueError(f"(b,c,h,w) expected, but {img.shape}")
+            raise ValueError(f"Expected (C,H,W) or (T,C,H,W), got shape {img.shape}")
 
         cur_height, cur_width = img.shape[2:]
 
@@ -769,11 +979,10 @@ class BaseDataset(torch.utils.data.Dataset):
         pad_height = max(0, int(height - resized_height))
         pad_width = max(0, int(width - resized_width))
 
-        # pad on left and top of image
         padded_img = F.pad(resized_img, (pad_width, 0, pad_height, 0), value=pad_value)
 
-        # rearrange back to (c, h, w)
-        padded_img = rearrange(padded_img, "1 c h w -> c h w")
+        if not batched:
+            padded_img = padded_img.squeeze(0)
         return padded_img
 
     @staticmethod
@@ -827,7 +1036,6 @@ class LeRobotDataset(BaseDataset):
         episodes: Dictionary mapping episode_index to episode info.
         image_transforms: Optional image transforms to apply.
         delta_timestamps_params: Processed delta timestamp parameters.
-        feature2group: Mapping from features to temporal groups.
         video_backend: Backend used for video decoding.
         standardize: Whether to standardize data format.
 
@@ -863,7 +1071,6 @@ class LeRobotDataset(BaseDataset):
         delta_timestamps_std: dict[str, np.ndarray | list[float]] | None = None,
         delta_timestamps_lower: dict[str, np.ndarray | list[float]] | None = None,
         delta_timestamps_upper: dict[str, np.ndarray | list[float]] | None = None,
-        feature2group: dict[str, tuple[str, (list[int] | int | None)]] | None = None,
         tolerance_s: float = 1e-4,
         revision: str | None = None,
         force_cache_sync: bool = False,
@@ -963,39 +1170,18 @@ class LeRobotDataset(BaseDataset):
             image_transforms (Callable | None, optional): You can pass standard v2 image transforms from
                 torchvision.transforms.v2 here which will be applied to visual modalities (whether they come
                 from videos or images). Defaults to None.
-            delta_timestamps (dict[list[float]] | None, optional): Dictionary where each key is a group name and its
-                corresponding value is a list of delta timestamps in seconds. For example, {'group1': [0, 0.1]} means
-                features of group1 will be returned as a chunk of 2, with the first element being the value at current
-                time and the second element being the value at current time + 0.1 seconds. This will also add a key
-                named '{feature}_is_pad' to the returned item, with a boolean type and a length of 2, indicating whether
-                the feature is padded or not. Padding will happen when t + 0.1 is outside the episode time range.
+            delta_timestamps (dict[list[float]] | None, optional): Dictionary mapping feature
+                names to lists of delta timestamps in seconds. For example,
+                ``{'state': [0.0], 'action': [0, 0.5, 1.0]}`` means state is sampled at the current
+                time and action is sampled at three offsets. A ``{feature}_is_pad`` boolean mask of the
+                same length is added to the returned item. Defaults to None.
+            delta_timestamps_std: (dict[list[float]] | None, optional): Per-feature standard
+                deviation for the delta timestamps. Absent keys are treated as deterministic (std=0).
                 Defaults to None.
-            delta_timestamps_std: (dict[list[float]] | None, optional): Similar to delta_timestamps, but specifies an
-                optional standard deviation for the delta timestamps. If a key is absent, the delta timestamps for that
-                key will be deterministic. If a key is present without corresponding delta_timestamps, it will be
-                ignored. E.g., delta_timestamps={'group1': [0, 0.1]} and delta_timestamps_std={'group1': [0, 0.05]} will
-                result in a chunk of 2, with the first element being the feature at current time and the second
-                element at a time following a Gaussian distribution with N(t+0.1, 0.05^2). When it takes on a value
-                outside the episode, the corresponding element in `{feature}_is_mask` will be set to True.
-                Defaults to None.
-            delta_timestamps_lower: (dict[list[float]] | None, optional): Similar to delta_timestamps_std, but specifies
-                a minimum value for the delta timestamps. When specified, the delta timestamps will be lower-clipped
-                accordingly. Defaults to None.
-            delta_timestamps_upper: (dict[list[float]] | None, optional): Similar to delta_timestamps_std, but specifies
-                a maximum value for the delta timestamps. When specified, the delta timestamps will be upper-clipped
-                accordingly. Defaults to None.
-            feature2group: (dict[str, tuple[str, (list[int] | int | None)]] | None, optional): Dictionary mapping every
-                individual feature to a tuple of (group name, indices). Group names are keys passed to delta_timestamps.
-                If `indices` is None, will use all indices in the group. If indices is a list, will use only those
-                indices in the corresponding order, including duplicates if present. If indices is an int, will return
-                that index only, resulting in a reduction in ndim by 1.
-                For example, `feature2group={'action': ('group1', None), 'observation.state': ('group2', 0),
-                'observation.images.left_hand': ('group2', [0, 1])}` means the feature `action` will use resolved
-                `delta_timestamps` from `group1` and will return every index. Also, `observation.state` will pick the
-                first element (index-0) of `group2`. `observation.images.left_hand` will pick the first and second
-                elements (indices 0 and 1) of `group2` and return them as a chunk of 2 images. The first element of
-                `observation.images.left_hand` and the state vector will always be sampled at the same timestamp despite
-                having gaussian noise applied, because they are in the same group.
+            delta_timestamps_lower: (dict[list[float]] | None, optional): Per-feature lower bound
+                for the delta timestamps. Defaults to None.
+            delta_timestamps_upper: (dict[list[float]] | None, optional): Per-feature upper bound
+                for the delta timestamps. Defaults to None.
             tolerance_s (float, optional): Tolerance in seconds used to ensure data timestamps are actually in
                 sync with the fps value. It is used at the init of the dataset to make sure that each
                 timestamps is separated to the next by 1/fps +/- tolerance_s. This also applies to frames
@@ -1023,19 +1209,12 @@ class LeRobotDataset(BaseDataset):
         self.repo_id = repo_id
         self.root = Path(root) if root else HF_OPENTAU_HOME / repo_id
         self.image_transforms = image_transforms
-        if bool(delta_timestamps) ^ bool(feature2group):
-            raise ValueError(
-                "Either both delta_timestamps and feature2group should be provided, or neither of them."
-            )
-        # delta_timestamps_params is a 4 tuple (mean, std, lower, upper)
         self.delta_timestamps_params = self.compute_delta_params(
             delta_timestamps,
             delta_timestamps_std,
             delta_timestamps_lower,
             delta_timestamps_upper,
         )
-        self.feature2group = feature2group or {}
-        self._check_feature_group_mapping()
         self.episodes = episodes
         self.tolerance_s = tolerance_s
         self.revision = revision if revision else CODEBASE_VERSION
@@ -1063,6 +1242,7 @@ class LeRobotDataset(BaseDataset):
         # Unused attributes
         self.image_writer = None
         self.episode_buffer = None
+        self.skip_video_stats = False
 
         self.root.mkdir(exist_ok=True, parents=True)
 
@@ -1070,6 +1250,59 @@ class LeRobotDataset(BaseDataset):
         self.meta = LeRobotDatasetMetadata(
             self.repo_id, self.root, self.revision, force_cache_sync=force_cache_sync
         )
+
+        # Overlay setup: when info.json declares a `videos.source_repo`, all video
+        # reads are routed to that upstream repo. Fetch its info.json once (for
+        # the path template + chunks_size) and cache under the canonical
+        # HF_OPENTAU_HOME/<source_repo> location, so a future vanilla load of the
+        # source repo reuses the same files. Must run before get_episodes_file_paths().
+        self._overlay: dict | None = None
+        videos_meta = self.meta.info.get("videos") or {}
+        if videos_meta.get("source_repo"):
+            src_repo = videos_meta["source_repo"]
+            src_revision = videos_meta.get("source_revision")
+            src_root = HF_OPENTAU_HOME / src_repo
+            src_info_path = src_root / INFO_PATH
+            if not src_info_path.is_file():
+                acc = get_proc_accelerator()
+                if acc is not None and acc.num_processes > 1:
+                    if acc.is_main_process:
+                        src_info_path.parent.mkdir(exist_ok=True, parents=True)
+                        hf_hub_download(
+                            repo_id=src_repo,
+                            filename=INFO_PATH,
+                            repo_type="dataset",
+                            revision=src_revision,
+                            local_dir=src_root,
+                        )
+                    acc.wait_for_everyone()
+                else:
+                    src_info_path.parent.mkdir(exist_ok=True, parents=True)
+                    hf_hub_download(
+                        repo_id=src_repo,
+                        filename=INFO_PATH,
+                        repo_type="dataset",
+                        revision=src_revision,
+                        local_dir=src_root,
+                    )
+            src_info = json.loads(src_info_path.read_text())
+            self._overlay = {
+                "source_repo": src_repo,
+                "source_revision": src_revision,
+                "source_root": src_root,
+                "video_path": src_info["video_path"],
+                "chunks_size": src_info["chunks_size"],
+            }
+
+        self.control_mode = self.meta.control_mode
+        if "control_mode" not in self.meta.info and self.repo_id not in _CONTROL_MODE_WARNED:
+            _CONTROL_MODE_WARNED.add(self.repo_id)
+            logging.warning(
+                "Dataset %r has no `control_mode` field in meta/info.json; defaulting to 'unknown'. "
+                "Please add `control_mode` ∈ {'joint', 'ee', 'mixed'} to keep the mixture sampler honest.",
+                self.repo_id,
+            )
+
         if self.episodes is not None and self.meta._version >= packaging.version.parse("v2.1"):
             episodes_stats = [self.meta.episodes_stats[ep_idx] for ep_idx in self.episodes]
             self.stats = aggregate_stats(episodes_stats)
@@ -1098,6 +1331,47 @@ class LeRobotDataset(BaseDataset):
         episode_indices = np.asarray(no_transform_ds["episode_index"], dtype=np.int64)
         ep_data_index_np = {k: t.numpy() for k, t in self.episode_data_index.items()}
         check_timestamps_sync(timestamps, episode_indices, ep_data_index_np, self.fps, self.tolerance_s)
+
+        # Per-episode caches used by the optional-key emission path. Populated
+        # from meta/episodes.jsonl annotations when present, else filled with
+        # safe defaults that cause every annotated key to emit as _is_pad=True.
+        self.episode_lengths: dict[int, int] = {
+            ep: int(info["length"]) for ep, info in self.meta.episodes.items()
+        }
+        self.segment_starts_by_episode: dict[int, np.ndarray] = {}
+        for ep, info in self.meta.episodes.items():
+            starts = info.get("segments")
+            if starts is None or len(starts) == 0:
+                starts = [0]
+            self.segment_starts_by_episode[ep] = np.asarray(starts, dtype=np.int64)
+
+        # One memory string per segment. Read once from the parquet's "memory"
+        # column at segment-start indices so __getitem__ can resolve
+        # ``next_memory`` without a secondary parquet query per sample. When the
+        # dataset has no memory column (legacy), every segment gets "". Only
+        # the rows we need (segment starts across selected episodes) are
+        # materialized, which matters for multi-million-frame datasets.
+        has_memory_column = "memory" in self.meta.features
+        self.segment_memories_by_episode: dict[int, list[str]] = {}
+        if has_memory_column:
+            indices: list[int] = []
+            offsets: list[int] = []  # cumulative offsets into `indices`, one per episode
+            for ep in self.episodes:
+                offsets.append(len(indices))
+                starts = self.segment_starts_by_episode[ep]
+                ep_start = int(self.episode_data_index["from"][self.epi2idx[ep]].item())
+                indices.extend(int(ep_start + s) for s in starts)
+            if indices:
+                memory_rows = self.hf_dataset.with_format("arrow").select(indices)["memory"].to_pylist()
+            else:
+                memory_rows = []
+            for ep, off in zip(self.episodes, offsets, strict=True):
+                n = len(self.segment_starts_by_episode[ep])
+                self.segment_memories_by_episode[ep] = [str(m) for m in memory_rows[off : off + n]]
+        else:
+            for ep in self.episodes:
+                starts = self.segment_starts_by_episode[ep]
+                self.segment_memories_by_episode[ep] = [""] * len(starts)
 
     @on_accelerate_main_proc(local=True, _sync=True)
     def push_to_hub(
@@ -1186,7 +1460,7 @@ class LeRobotDataset(BaseDataset):
 
         self.pull_from_repo(allow_patterns=files, ignore_patterns=ignore_patterns)
 
-    def get_episodes_file_paths(self) -> list[Path]:
+    def get_episodes_file_paths(self) -> list[str]:
         """Get file paths for all selected episodes.
 
         Returns paths for both parquet data files and video files (if applicable)
@@ -1197,7 +1471,9 @@ class LeRobotDataset(BaseDataset):
         """
         episodes = self.episodes if self.episodes is not None else list(range(self.meta.total_episodes))
         fpaths = [str(self.meta.get_data_file_path(ep_idx)) for ep_idx in episodes]
-        if len(self.meta.video_keys) > 0:
+        # Overlay repos don't carry videos themselves — those are pulled lazily
+        # from the source repo by _resolve_video_path on first access.
+        if len(self.meta.video_keys) > 0 and self._overlay is None:
             video_files = [
                 str(self.meta.get_video_file_path(ep_idx, vid_key))
                 for vid_key in self.meta.video_keys
@@ -1228,7 +1504,7 @@ class LeRobotDataset(BaseDataset):
         """
         features = get_hf_features_from_features(self.features)
         ft_dict = {col: [] for col in features}
-        hf_dataset = datasets.Dataset.from_dict(ft_dict, features=features, split="train")
+        hf_dataset = datasets.Dataset.from_dict(ft_dict, features=features, split=datasets.Split.TRAIN)
 
         # TODO(aliberts): hf_dataset.set_format("torch")
         hf_dataset.set_transform(hf_transform_to_torch)
@@ -1263,7 +1539,7 @@ class LeRobotDataset(BaseDataset):
 
     def _get_query_indices_soft(
         self, idx: int, ep_idx: int
-    ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    ) -> tuple[dict[str, np.ndarray], dict[str, torch.Tensor]]:
         """Get soft (float) indices for querying features with delta timestamps.
 
         Computes indices for features based on delta timestamps, accounting for
@@ -1283,18 +1559,13 @@ class LeRobotDataset(BaseDataset):
 
         # Get the delta_indices by group
         delta_indices = get_delta_indices_soft(self.delta_timestamps_params, self.fps)
-        # Map from group to feature
-        delta_indices = {
-            feature: delta_indices[group][
-                slice(None) if indices is None else [indices] if isinstance(indices, int) else indices
-            ]
-            for feature, (group, indices) in self.feature2group.items()
-        }
         query_indices = {
             key: np.clip(idx + delta_idx, ep_start, ep_end - 1) for key, delta_idx in delta_indices.items()
         }
         padding = {  # Pad values outside of current episode range
-            f"{key}_is_pad": torch.BoolTensor((idx + delta_idx < ep_start) | (idx + delta_idx >= ep_end))
+            f"{key}_is_pad": torch.tensor(
+                (idx + delta_idx < ep_start) | (idx + delta_idx >= ep_end), dtype=torch.bool
+            )
             for key, delta_idx in delta_indices.items()
         }
         return query_indices, padding
@@ -1396,6 +1667,34 @@ class LeRobotDataset(BaseDataset):
             if key not in self.meta.video_keys
         }
 
+    def _resolve_video_path(self, ep_idx: int, vid_key: str) -> Path:
+        """Resolve the on-disk video file path for a given episode + video key.
+
+        For vanilla datasets, returns the local-layout path under ``self.root``.
+        For overlay datasets, formats the source repo's ``video_path`` template
+        (using ``original_episode_index`` from ``meta/episodes.jsonl`` when
+        present, else the dense ``ep_idx``) and lazily downloads the file from
+        the source repo into ``HF_OPENTAU_HOME/<source_repo>/videos/...`` so
+        the cache is shared with future vanilla loads of the source repo.
+        """
+        if self._overlay is None:
+            return self.root / self.meta.get_video_file_path(ep_idx, vid_key)
+
+        src_ep = self.meta.episodes[ep_idx].get("original_episode_index", ep_idx)
+        ovl = self._overlay
+        chunk = src_ep // ovl["chunks_size"]
+        filename = ovl["video_path"].format(episode_chunk=chunk, video_key=vid_key, episode_index=src_ep)
+        local_path = ovl["source_root"] / filename
+        if not local_path.is_file():
+            hf_hub_download(
+                repo_id=ovl["source_repo"],
+                filename=filename,
+                repo_type="dataset",
+                revision=ovl["source_revision"],
+                local_dir=ovl["source_root"],
+            )
+        return local_path
+
     def _query_videos(self, query_timestamps: dict[str, np.ndarray], ep_idx: int) -> dict[str, torch.Tensor]:
         """Note: When using data workers (e.g. DataLoader with num_workers>0), do not call this function
         in the main process (e.g. by using a second Dataloader with num_workers=0). It will result in a
@@ -1404,7 +1703,7 @@ class LeRobotDataset(BaseDataset):
         """
         item = {}
         for vid_key, query_ts in query_timestamps.items():
-            video_path = self.root / self.meta.get_video_file_path(ep_idx, vid_key)
+            video_path = self._resolve_video_path(ep_idx, vid_key)
             frame_indices_soft = query_ts * self.fps
             if self.image_resample_strategy == "linear":
                 frame_indices_floor = np.floor(frame_indices_soft).astype(int)
@@ -1433,6 +1732,101 @@ class LeRobotDataset(BaseDataset):
 
         return item
 
+    def _lookup_segment_index(self, ep_idx: int, frame_in_ep: int) -> int:
+        """Return the zero-based segment index containing ``frame_in_ep``.
+
+        Uses the cached ``segment_starts_by_episode`` table. Legacy datasets
+        with a single placeholder segment always return 0.
+        """
+        starts = self.segment_starts_by_episode[ep_idx]
+        idx = int(np.searchsorted(starts, frame_in_ep, side="right")) - 1
+        return max(idx, 0)
+
+    def _segment_end_in_ep(self, ep_idx: int, seg_idx: int) -> int:
+        """Exclusive end-frame index of segment ``seg_idx`` within its episode."""
+        starts = self.segment_starts_by_episode[ep_idx]
+        if seg_idx + 1 < len(starts):
+            return int(starts[seg_idx + 1])
+        return self.episode_lengths[ep_idx]
+
+    def _lookup_next_memory(self, ep_idx: int, frame_in_ep: int) -> str:
+        """Return the memory string for frame ``frame_in_ep + 1``, clipped at episode end."""
+        ep_length = self.episode_lengths[ep_idx]
+        next_frame = min(frame_in_ep + 1, ep_length - 1)
+        seg = self._lookup_segment_index(ep_idx, next_frame)
+        memories = self.segment_memories_by_episode.get(ep_idx, [""])
+        if not memories:
+            return ""
+        return memories[min(seg, len(memories) - 1)]
+
+    def _sample_subgoal_frame(self, ep_idx: int, frame_in_ep: int, *, at_end_of_segment: bool) -> int:
+        """Pick a future frame index (within-episode) to serve as the subgoal source.
+
+        When ``at_end_of_segment`` is True, returns the last frame of the
+        current segment (clipped to the episode's last frame). Otherwise samples
+        a timestamp uniformly in ``[t, t + 4s]`` (wall-clock) and converts it to
+        a frame index, clipping to the current segment end and the episode end.
+        """
+        ep_length = self.episode_lengths[ep_idx]
+        seg_idx = self._lookup_segment_index(ep_idx, frame_in_ep)
+        seg_end_excl = self._segment_end_in_ep(ep_idx, seg_idx)
+        upper = min(seg_end_excl, ep_length) - 1  # inclusive upper bound.
+        upper = max(upper, frame_in_ep)
+        if at_end_of_segment:
+            return upper
+        window_frames = int(round(4.0 * self.fps))
+        top = min(frame_in_ep + window_frames, upper)
+        if top <= frame_in_ep:
+            return frame_in_ep
+        offset = int(torch.randint(low=0, high=top - frame_in_ep + 1, size=()).item())
+        return frame_in_ep + offset
+
+    def _load_subgoal_frames(self, ep_idx: int, frame_in_ep: int) -> dict[str, torch.Tensor]:
+        """Decode subgoal frames — one per camera slot — for this sample.
+
+        Subgoal image paths must be declared in ``meta/info.json`` under the
+        ``subgoals`` key. When the key is missing (the state of every
+        LeRobot dataset today), we assume no subgoal images exist and return
+        ``{}``; :meth:`BaseDataset._emit_optional_keys` then emits
+        ``subgoal_is_pad=True`` for every slot. Datasets opt in by adding
+        the key to info.json.
+
+        When the key IS present:
+        - The at-end-of-segment vs uniform sampling roll happens ONCE per
+          ``__getitem__`` call (shared across all camera slots); each slot
+          decodes the frame from its own video.
+        - Drop-roll is short-circuited here so a dropped subgoal skips the
+          per-camera ``_query_videos`` decode. When
+          ``self.enable_optional_key_dropout`` is False (e.g. the validation
+          subset), drop is never rolled — the frame-selection randomness
+          stays live because it's about which future frame to read, not
+          masking.
+        - Episodes with no ``segments`` entry in ``episodes.jsonl`` still
+          skip sampling (no segment boundaries → nothing to clip against).
+        """
+        if self.num_cams <= 0 or len(self.meta.video_keys) == 0:
+            return {}
+        if "subgoals" not in self.meta.info:
+            return {}
+        if "segments" not in self.meta.episodes[ep_idx]:
+            return {}
+        # Roll drop before any video decoding — at `subgoal_drop_prob=0.75` the
+        # old ordering threw away 75% of decodes.
+        if self.enable_optional_key_dropout and bool(torch.rand(()) < self.subgoal_drop_prob):
+            return {}
+        name_map = DATA_FEATURES_NAME_MAPPING[self._get_feature_mapping_key()]
+        at_end = bool(torch.rand(()) < self.subgoal_end_of_segment_prob)
+        subgoal_frame = self._sample_subgoal_frame(ep_idx, frame_in_ep, at_end_of_segment=at_end)
+        ts = subgoal_frame / self.fps
+        out: dict[str, torch.Tensor] = {}
+        for k in range(self.num_cams):
+            vid_key = name_map.get(f"camera{k}")
+            if vid_key is None or vid_key not in self.meta.video_keys:
+                continue
+            frames = self._query_videos({vid_key: np.array([ts])}, ep_idx)
+            out[f"subgoal{k}_raw"] = frames[vid_key]
+        return out
+
     def _add_padding_keys(self, item: dict, padding: dict[str, list[bool]]) -> dict:
         """Add padding mask keys to the item dictionary.
 
@@ -1455,8 +1849,12 @@ class LeRobotDataset(BaseDataset):
         item = self.hf_dataset[idx]
         ep_idx = item["episode_index"].item()
 
-        if self.episode_data_index is not None and self.epi2idx is not None:
-            ep_end = self.episode_data_index["to"][self.epi2idx[ep_idx]].item()
+        if self.episode_data_index is None or self.epi2idx is None:
+            raise RuntimeError(
+                "episode_data_index and epi2idx must be set before calling __getitem__. "
+                "This usually means the dataset was not properly initialized."
+            )
+        ep_end = int(self.episode_data_index["to"][self.epi2idx[ep_idx]].item())
 
         episodes_info = self.meta.episodes[ep_idx]
 
@@ -1485,9 +1883,9 @@ class LeRobotDataset(BaseDataset):
         task_idx = item["task_index"].item()
         item["task"] = self.meta.tasks[task_idx]
 
-        # If indices is an int, squeeze the feature
-        for feature, (_, indices) in self.feature2group.items():
-            if isinstance(indices, int):
+        # Squeeze the temporal dimension for features with a single delta timestamp
+        for feature, mean in self.delta_timestamps_params[0].items():
+            if len(mean) == 1 and feature in item:
                 item[feature] = item[feature].squeeze(0)
 
         # The conversion script of AGI BOT dataset uses a dataloader to enumerate data and compute stats.
@@ -1502,7 +1900,21 @@ class LeRobotDataset(BaseDataset):
             # don't convert to timestamp to `float`, because torch.float64 is not supported on MPS
             timestamp = item["timestamp"]
 
-            # change data naming to standard data format
+            # Attach raw optional fields (stripped to _raw suffix) so
+            # BaseDataset._emit_optional_keys can apply dropout uniformly.
+            ep_start = int(self.episode_data_index["from"][self.epi2idx[ep_idx]].item())
+            frame_in_ep = idx - ep_start
+            if "memory" in item:
+                item["memory_raw"] = str(item["memory"])
+            if "mistake" in item:
+                item["mistake_raw"] = int(item["mistake"])
+            item["next_memory_raw"] = self._lookup_next_memory(ep_idx, frame_in_ep)
+            quality = self.meta.episodes[ep_idx].get("quality")
+            if quality is not None:
+                item["quality_raw"] = int(quality)
+            item["speed_raw"] = int(round(self.episode_lengths[ep_idx] / 500) * 500)
+            item.update(self._load_subgoal_frames(ep_idx, frame_in_ep))
+
             item = self._to_standard_data_format(item)
 
             if self.meta.advantages is not None:
@@ -1560,11 +1972,14 @@ class LeRobotDataset(BaseDataset):
 
     def create_episode_buffer(self, episode_index: int | None = None) -> dict:
         current_ep_idx = self.meta.total_episodes if episode_index is None else episode_index
+        deferred = getattr(self, "deferred_video_keys", set())
         ep_buffer = {}
         # size and task are special cases that are not in self.features
         ep_buffer["size"] = 0
         ep_buffer["task"] = []
         for key in self.features:
+            if key in deferred:
+                continue
             ep_buffer[key] = current_ep_idx if key == "episode_index" else []
         return ep_buffer
 
@@ -1587,13 +2002,18 @@ class LeRobotDataset(BaseDataset):
         This function only adds the frame to the episode_buffer. Apart from images — which are written in a
         temporary directory — nothing is written to disk. To save those frames, the 'save_episode()' method
         then needs to be called.
+
+        Video features listed in ``deferred_video_keys`` (set via
+        :meth:`create`) may be omitted from the frame; their observations will
+        be attached later via :meth:`attach_video`.
         """
         # Convert torch to numpy if needed
         for name in frame:
             if isinstance(frame[name], torch.Tensor):
                 frame[name] = frame[name].numpy()
 
-        validate_frame(frame, self.features)
+        deferred = getattr(self, "deferred_video_keys", set())
+        validate_frame(frame, self.features, deferred_features=deferred or None)
 
         if self.episode_buffer is None:
             self.episode_buffer = self.create_episode_buffer()
@@ -1637,11 +2057,19 @@ class LeRobotDataset(BaseDataset):
             episode_data (dict | None, optional): Dict containing the episode data to save. If None, this will
                 save the current episode in self.episode_buffer, which is filled with 'add_frame'. Defaults to
                 None.
-        """
-        if not episode_data:
-            episode_buffer = self.episode_buffer
 
-        validate_episode_buffer(episode_buffer, self.meta.total_episodes, self.features)
+        Note:
+            When ``deferred_video_keys`` are configured, the corresponding video
+            features are excluded from validation, encoding, and existence
+            checks. Use :meth:`attach_video` after saving episodes to supply
+            the video files.
+        """
+        episode_buffer = self.episode_buffer if episode_data is None else episode_data
+        if episode_buffer is None:
+            raise RuntimeError("No episode data provided and no episode buffer exists. Call add_frame first.")
+
+        deferred = getattr(self, "deferred_video_keys", set())
+        validate_episode_buffer(episode_buffer, self.meta.total_episodes, self.features, deferred or None)
 
         # size and task are special cases that won't be added to hf_dataset
         episode_length = episode_buffer.pop("size")
@@ -1666,17 +2094,53 @@ class LeRobotDataset(BaseDataset):
             # are processed separately by storing image path and frame info as meta data
             if key in ["index", "episode_index", "task_index"] or ft["dtype"] in ["image", "video"]:
                 continue
+            if key in deferred:
+                continue
             episode_buffer[key] = np.stack(episode_buffer[key])
 
         self._wait_image_writer()
         self._save_episode_table(episode_buffer, episode_index)
-        ep_stats = compute_episode_stats(
-            episode_buffer, self.features, skip_video_stats=getattr(self, "skip_video_stats", False)
-        )
 
-        if len(self.meta.video_keys) > 0:
-            video_paths = self.encode_episode_videos(episode_index)
-            for key in self.meta.video_keys:
+        # Deferred keys are excluded from effective_features below, so only
+        # honor the explicit dataset-level setting for skipping video stats.
+        skip_video = getattr(self, "skip_video_stats", False)
+        # Build a features dict that excludes deferred keys so compute_episode_stats
+        # does not try to read image paths that don't exist, while still
+        # computing stats for non-deferred image/video features.
+        effective_features = {k: v for k, v in self.features.items() if k not in deferred}
+        ep_stats = compute_episode_stats(episode_buffer, effective_features, skip_video_stats=skip_video)
+
+        # Add placeholder stats for deferred video keys so downstream code
+        # (standardization, dataset mixing) never encounters missing keys.
+        for key in deferred:
+            shape = self.features[key]["shape"]
+            names = self.features[key].get("names") or []
+            # Locate channel axis; LeRobot v2.1's default image convention is
+            # (H, W, C) with names ["height", "width", "channel"], but some
+            # callers declare (C, H, W). Look it up by name, falling back to
+            # the CHW convention that aggregate_stats's (3, 1, 1) assertion
+            # ultimately expects.
+            if "channel" in names:
+                c = shape[names.index("channel")]
+            elif "channels" in names:
+                c = shape[names.index("channels")]
+            elif len(shape) >= 3:
+                c = shape[0]
+            else:
+                c = 3
+            ep_stats[key] = {
+                "min": np.zeros((c, 1, 1), dtype=np.float64),
+                "max": np.ones((c, 1, 1), dtype=np.float64),
+                "mean": np.full((c, 1, 1), 0.5, dtype=np.float64),
+                "std": np.full((c, 1, 1), 0.5, dtype=np.float64),
+                "count": np.array([episode_length]),
+            }
+
+        # Encode videos for non-deferred video keys only
+        non_deferred_video_keys = [k for k in self.meta.video_keys if k not in deferred]
+        if non_deferred_video_keys:
+            video_paths = self.encode_episode_videos(episode_index, skip_keys=deferred)
+            for key in non_deferred_video_keys:
                 episode_buffer[key] = video_paths[key]
 
         # `meta.save_episode` be executed after encoding the videos
@@ -1698,6 +2162,8 @@ class LeRobotDataset(BaseDataset):
         missing_videos: list[str] = []
         for ep_idx in range(expected_episodes):
             for vid_key in self.meta.video_keys:
+                if vid_key in deferred:
+                    continue
                 video_path = self.root / self.meta.get_video_file_path(ep_idx, vid_key)
                 if not video_path.is_file():
                     missing_videos.append(str(video_path))
@@ -1722,7 +2188,9 @@ class LeRobotDataset(BaseDataset):
 
     def _save_episode_table(self, episode_buffer: dict, episode_index: int) -> None:
         episode_dict = {key: episode_buffer[key] for key in self.hf_features}
-        ep_dataset = datasets.Dataset.from_dict(episode_dict, features=self.hf_features, split="train")
+        ep_dataset = datasets.Dataset.from_dict(
+            episode_dict, features=self.hf_features, split=datasets.Split.TRAIN
+        )
         ep_dataset = embed_images(ep_dataset)
         self.hf_dataset = concatenate_datasets([self.hf_dataset, ep_dataset])
         self.hf_dataset.set_transform(hf_transform_to_torch)
@@ -1731,6 +2199,8 @@ class LeRobotDataset(BaseDataset):
         ep_dataset.to_parquet(ep_data_path)
 
     def clear_episode_buffer(self) -> None:
+        if self.episode_buffer is None:
+            return
         episode_index = self.episode_buffer["episode_index"]
         if self.image_writer is not None:
             for cam_key in self.meta.camera_keys:
@@ -1774,17 +2244,24 @@ class LeRobotDataset(BaseDataset):
         Note: `encode_video_frames` is a blocking call. Making it asynchronous shouldn't speedup encoding,
         since video encoding with ffmpeg is already using multithreading.
         """
+        skip_keys = getattr(self, "deferred_video_keys", None)
         for ep_idx in range(self.meta.total_episodes):
-            self.encode_episode_videos(ep_idx)
+            self.encode_episode_videos(ep_idx, skip_keys=skip_keys)
 
-    def encode_episode_videos(self, episode_index: int) -> dict:
+    def encode_episode_videos(self, episode_index: int, skip_keys: set[str] | None = None) -> dict:
         """
         Use ffmpeg to convert frames stored as png into mp4 videos.
         Note: `encode_video_frames` is a blocking call. Making it asynchronous shouldn't speedup encoding,
         since video encoding with ffmpeg is already using multithreading.
+
+        Args:
+            episode_index: Index of the episode to encode.
+            skip_keys: Optional set of video keys to skip (e.g. deferred video keys).
         """
         video_paths = {}
         for key in self.meta.video_keys:
+            if skip_keys and key in skip_keys:
+                continue
             video_path = self.root / self.meta.get_video_file_path(episode_index, key)
             video_paths[key] = str(video_path)
             if video_path.is_file():
@@ -1797,76 +2274,157 @@ class LeRobotDataset(BaseDataset):
 
         return video_paths
 
-    def _separate_image_in_time(self, item: dict):
-        name_map = DATA_FEATURES_NAME_MAPPING[self._get_feature_mapping_key()]
-        cam_keys = {v for k, v in name_map.items() if k.startswith("camera")}
-        for k in cam_keys:
-            images = item.pop(k)
-            if len(images) == 2:
-                item[k + "_local"], item[k] = images
+    def attach_video(
+        self,
+        episode_index: int,
+        video_key: str,
+        input_video_path: str | Path,
+        overwrite: bool = False,
+        vcodec: str = "libsvtav1",
+        pix_fmt: str = "yuv420p",
+        g: int | None = 2,
+        crf: int | None = 30,
+        start_time: float | None = None,
+    ) -> Path:
+        """Attach a pre-recorded MP4 video to an episode with deferred video observations.
 
-            pads = item.get(k + "_is_pad")
-            if hasattr(pads, "__len__") and len(pads) == 2:
-                item[k + "_local_is_pad"], item[k + "_is_pad"] = pads
+        The source video is resampled to the dataset's FPS and trimmed so it
+        contains exactly as many frames as the episode.  The resulting file is
+        placed in the standard video path for the dataset.
+
+        This method is meant to be called **after** :meth:`save_episode` for
+        episodes whose video observations were deferred (see the
+        ``deferred_video_keys`` parameter of :meth:`create`).
+
+        After attaching videos for all deferred keys and episodes, you should
+        call :meth:`update_video_info` to update the dataset metadata with the
+        actual video properties (resolution, codec, etc.).
+
+        Args:
+            episode_index: Index of the episode to attach the video to.
+            video_key: The video feature key (e.g. ``"observation.images.top"``).
+            input_video_path: Path to the source MP4 file.
+            overwrite: Whether to overwrite an existing video at the target path.
+            vcodec: Video codec for re-encoding. Defaults to "libsvtav1".
+            pix_fmt: Pixel format. Defaults to "yuv420p".
+            g: GOP size. Defaults to 2.
+            crf: Constant Rate Factor. Defaults to 30.
+            start_time: Optional start offset in seconds into the source video.
+                Useful when only a portion of the recording overlaps with the
+                episode data. Defaults to None (start from the beginning).
+
+        Returns:
+            Path to the written video file inside the dataset.
+
+        Raises:
+            ValueError: If ``video_key`` is not a declared video feature, or the
+                episode index does not exist.
+            FileNotFoundError: If ``input_video_path`` does not exist.
+        """
+        if video_key not in self.meta.video_keys:
+            raise ValueError(
+                f"'{video_key}' is not a video feature. Available video keys: {self.meta.video_keys}"
+            )
+        if episode_index not in self.meta.episodes:
+            raise ValueError(
+                f"Episode {episode_index} does not exist. Total episodes: {self.meta.total_episodes}"
+            )
+
+        episode_length = self.meta.episodes[episode_index]["length"]
+        output_path = self.root / self.meta.get_video_file_path(episode_index, video_key)
+
+        if output_path.is_file() and not overwrite:
+            logging.info(
+                "Video already exists at %s, skipping (use overwrite=True to replace).",
+                output_path,
+            )
+            return output_path
+
+        resample_and_trim_video(
+            input_path=input_video_path,
+            output_path=output_path,
+            target_fps=self.fps,
+            num_frames=episode_length,
+            vcodec=vcodec,
+            pix_fmt=pix_fmt,
+            g=g,
+            crf=crf,
+            overwrite=overwrite,
+            start_time=start_time,
+        )
+
+        logging.info(
+            "Attached video for episode %d, key '%s': %s -> %s (%d frames @ %d fps)",
+            episode_index,
+            video_key,
+            input_video_path,
+            output_path,
+            episode_length,
+            self.fps,
+        )
+        return output_path
+
+    def update_video_info(self) -> None:
+        """Update video metadata from the first episode's video files.
+
+        Call this after attaching all deferred videos to populate the ``info``
+        field of each video feature with actual video properties (resolution,
+        codec, etc.) and persist the updated metadata to disk.
+        """
+        self.meta.update_video_info()
+        write_info(self.meta.info, self.meta.root)
 
     @staticmethod
     def compute_delta_params(
-        mean: dict[str, np.ndarray | list[float]],
-        std: dict[str, np.ndarray | list[float]],
-        lower: dict[str, np.ndarray | list[float]],
-        upper: dict[str, np.ndarray | list[float]],
-    ):
+        mean: dict[str, np.ndarray | list[float]] | None,
+        std: dict[str, np.ndarray | list[float]] | None,
+        lower: dict[str, np.ndarray | list[float]] | None,
+        upper: dict[str, np.ndarray | list[float]] | None,
+    ) -> DeltaTimestampInfo:
         r"""Process the parameters `mean`, `std`, `lower` and `upper` for delta timestamps.
-        Delta timestamps will be computed dynamically in `__getitem__` with `clip(dT, lower, upper)` where `dT` follows
-        the gaussian distribution N(mean, std^2). Each parameter is a dictionary mapping group names to sequences of
+
+        Delta timestamps are computed dynamically in ``__getitem__`` with
+        ``clip(dT, lower, upper)`` where ``dT ~ N(mean, std^2)``.  Each
+        parameter is a dictionary mapping **feature names** to sequences of
         floats.
 
-        For example, mean = {"group1": [-0.1, 0.0, 0.1], "group2": [0.0, 0.2]}. indicates that 3 delta timestamps for
-        features in group1 will be sampled: time t-0.1, t, and t+0.1; and 2 delta timestamps for features in group2 will
-        be sampled: time t and t+0.2, where t is the timestamp of the current data point.
+        For example, ``mean = {"state": [0.0], "action": [0.0, 0.5, 1.0]}``
+        means the ``state`` feature will be sampled at ``t + 0.0`` and the
+        ``action`` feature will be sampled at three offsets ``t``, ``t+0.5``
+        and ``t+1.0``.
 
-        It is assumed that the `std`, `lower`, and `upper` have the same keys as `mean`, and matching keys have values
-        of the same length. If a key absent from `std`, `lower`, or `upper`, it will be set to a default value.
-        Namely, `std` will be set to all 0, `lower` will be set to all `-inf`, and `upper` will be set to `+inf`, with
-        lengths equal to the length of sequences in `mean` for that key.
-        If a key is absent from `mean` but present in `std`, `lower`, or `upper`, it will be ignored.
-
-        After processing, the function returns four dictionaries: `mean`, `std`, `lower`, and `upper`, where each key
-        is a feature name and each value is a numpy array of floats, satisfying the above conditions.
+        Keys present in ``std`` / ``lower`` / ``upper`` but absent from
+        ``mean`` are ignored.  Keys absent from ``std`` / ``lower`` /
+        ``upper`` but present in ``mean`` receive sensible defaults (0 for
+        std, -inf / +inf for bounds).
         """
         inf = float("inf")
-        mean = mean or {}
-        mean = {k: np.array(v) for k, v in mean.items()}
+        mean_np: DeltaTimestampParam = {k: np.array(v) for k, v in (mean or {}).items()}
 
-        std = std or {}
-        std = {k: np.array(std.get(k) or np.zeros_like(v)) for k, v in mean.items()}
+        std_raw = std or {}
+        std_np: DeltaTimestampParam = {
+            k: np.array(std_raw.get(k) or np.zeros_like(v)) for k, v in mean_np.items()
+        }
 
-        lower = lower or {}
-        lower = {k: np.array(lower.get(k) or (np.zeros_like(v) - inf)) for k, v in mean.items()}
+        lower_raw = lower or {}
+        lower_np: DeltaTimestampParam = {
+            k: np.array(lower_raw.get(k) or (np.zeros_like(v) - inf)) for k, v in mean_np.items()
+        }
 
-        upper = upper or {}
-        upper = {k: np.array(upper.get(k) or (np.zeros_like(v) + inf)) for k, v in mean.items()}
+        upper_raw = upper or {}
+        upper_np: DeltaTimestampParam = {
+            k: np.array(upper_raw.get(k) or (np.zeros_like(v) + inf)) for k, v in mean_np.items()
+        }
 
-        for k in mean:
-            if not (mean[k].shape == std[k].shape == lower[k].shape == upper[k].shape):
+        for k in mean_np:
+            if not (mean_np[k].shape == std_np[k].shape == lower_np[k].shape == upper_np[k].shape):
                 raise ValueError(
                     f"Delta timestamps parameters for {k} have inconsistent shapes: "
-                    f"mean={mean[k].shape}, std={std[k].shape}, lower={lower[k].shape}, upper={upper[k].shape}"
+                    f"mean={mean_np[k].shape}, std={std_np[k].shape}, "
+                    f"lower={lower_np[k].shape}, upper={upper_np[k].shape}"
                 )
 
-        return mean, std, lower, upper
-
-    def _check_feature_group_mapping(self):
-        for feature, (group, indices) in self.feature2group.items():
-            if group not in self.delta_timestamps_params[0]:
-                raise ValueError(
-                    f"Feature '{feature}' is mapped to group '{group}', which is not present in "
-                    "delta_timestamps_params. Please check the mapping."
-                )
-            if indices is not None and not isinstance(indices, (int, list)):
-                raise ValueError(
-                    f"Indices for feature '{feature}' in group '{group}' should be a list, an int, or None"
-                )
+        return mean_np, std_np, lower_np, upper_np
 
     @classmethod
     def create(
@@ -1885,8 +2443,20 @@ class LeRobotDataset(BaseDataset):
         vector_resample_strategy: str = "nearest",
         standardize: bool = True,
         skip_video_stats: bool = False,
+        deferred_video_keys: set[str] | None = None,
     ) -> "LeRobotDataset":
-        """Create a LeRobot Dataset from scratch in order to record data."""
+        """Create a LeRobot Dataset from scratch in order to record data.
+
+        Args:
+            deferred_video_keys: Optional set of video feature keys whose image
+                observations will be provided later via :meth:`attach_video`
+                instead of being passed to :meth:`add_frame`. When set, these
+                keys are omitted from frame validation, episode video encoding,
+                and post-save video existence checks. After all episodes are
+                recorded, call :meth:`attach_video` for each episode to supply
+                an MP4 that will be resampled to the dataset FPS and trimmed to
+                the episode length.
+        """
         obj = cls.__new__(cls)
         obj.meta = LeRobotDatasetMetadata.create(
             repo_id=repo_id,
@@ -1905,6 +2475,16 @@ class LeRobotDataset(BaseDataset):
         if image_writer_processes or image_writer_threads:
             obj.start_image_writer(image_writer_processes, image_writer_threads)
 
+        # Deferred video keys: video features whose observations are attached later
+        obj.deferred_video_keys = set(deferred_video_keys) if deferred_video_keys else set()
+        if obj.deferred_video_keys:
+            unknown = obj.deferred_video_keys - set(obj.meta.video_keys)
+            if unknown:
+                raise ValueError(
+                    f"deferred_video_keys {unknown} are not declared as video features. "
+                    f"Available video keys: {obj.meta.video_keys}"
+                )
+
         # TODO(aliberts, rcadene, alexander-soare): Merge this with OnlineBuffer/DataBuffer
         obj.episode_buffer = obj.create_episode_buffer()
 
@@ -1912,7 +2492,6 @@ class LeRobotDataset(BaseDataset):
         obj.hf_dataset = obj.create_hf_dataset()
         obj.image_transforms = None
         obj.delta_timestamps_params = obj.compute_delta_params(None, None, None, None)
-        obj.feature2group = {}
         obj.episode_data_index = None
         obj.video_backend = video_backend if video_backend is not None else get_safe_default_codec()
         obj.image_resample_strategy = image_resample_strategy
