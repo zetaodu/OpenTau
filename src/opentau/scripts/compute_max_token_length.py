@@ -51,7 +51,7 @@ def get_tokenizer(cfg: TrainPipelineConfig) -> callable:
 
     # TODO: Add `elif` for other policy types if needed
     if issubclass(policy_class, PI0Policy) or issubclass(policy_class, PI05Policy):
-        return AutoTokenizer.from_pretrained("google/paligemma-3b-pt-224")
+        return AutoTokenizer.from_pretrained("/data/TensorAuto_pi05_base/paligemma-3b-pt-224")
 
     raise ValueError(f"Unsupported policy type: {cfg.policy.type}")
 

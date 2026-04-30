@@ -177,10 +177,10 @@ def make_dataset(
     """
     image_transforms = ImageTransforms(cfg.image_transforms) if cfg.image_transforms.enable else None
 
-    if isinstance(cfg.vqa, str) + isinstance(cfg.repo_id, str) != 1:
+    if isinstance(cfg.vqa, str) + isinstance(cfg.repo_id, str) != 1: #VQA（cfg.vqa 是字符串）
         raise ValueError("Exactly one of `cfg.vqa` and `cfg.repo_id` should be provided.")
 
-    if isinstance(cfg.vqa, str):
+    if isinstance(cfg.vqa, str): #VQA（cfg.vqa 是字符串）
         ds_cls = available_vqa_datasets.get(cfg.vqa)
         if ds_cls is None:
             raise ValueError(
@@ -188,7 +188,7 @@ def make_dataset(
             )
         # TODO support dataset-specific arg / kwargs
         dataset = ds_cls(train_cfg)
-    elif isinstance(cfg.repo_id, str):
+    elif isinstance(cfg.repo_id, str): # LeRobot 机器人数据（cfg.repo_id 是字符串）
         ds_meta = LeRobotDatasetMetadata(cfg.repo_id, root=cfg.root, revision=cfg.revision)
         (dt_mean, dt_std, dt_lower, dt_upper), f2g = resolve_delta_timestamps(train_cfg, cfg, ds_meta)
         dataset = LeRobotDataset(
@@ -211,7 +211,7 @@ def make_dataset(
 
     # TODO vqa datasets implement stats in original feature names, but camera_keys are standardized names
     if not isinstance(cfg.vqa, str) and "dummy" not in cfg.repo_id and cfg.use_imagenet_stats:
-        for key in dataset.meta.camera_keys:
+        for key in dataset.meta.camera_keys: #213–218 行：为相机特征添加 ImageNet 统计信息。
             for stats_type, stats in IMAGENET_STATS.items():
                 if key not in dataset.meta.stats:
                     dataset.meta.stats[key] = {}

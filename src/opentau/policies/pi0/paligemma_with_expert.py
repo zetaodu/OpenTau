@@ -214,7 +214,7 @@ class PaliGemmaWithExpertModel(PreTrainedModel):
         self.config = config
 
         if config.load_pretrained_paligemma:
-            self.paligemma = PaliGemmaForConditionalGeneration.from_pretrained("google/paligemma-3b-pt-224")
+            self.paligemma = PaliGemmaForConditionalGeneration.from_pretrained("/data/TensorAuto_pi05_base/paligemma-3b-pt-224")
         else:
             self.paligemma = PaliGemmaForConditionalGeneration(config=config.paligemma_config)
         self.gemma_expert = GemmaForCausalLM(config=config.gemma_expert_config)

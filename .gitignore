@@ -178,3 +178,6 @@ cython_debug/
 # Cursor configuration
 .cursorignore
 .cursorindexingignore
+
+outputs/
+.venv/

@@ -1,0 +1,23 @@
+dataset_mixture:
+  datasets:
+    - repo_id: duzetao/ph2d_20dim_v21_video
+      # root: /data/ph2d
+      root: /data/ph2d/duzetao/ph2d_20dim_v21_video
+  weights:
+    - 1.0
+  action_freq: 50.0
+  image_resample_strategy: nearest
+  vector_resample_strategy: nearest
+
+num_cams: 2
+max_state_dim: 32
+max_action_dim: 32
+use_policy_training_preset: true
+batch_size: 12
+steps: 20000
+log_freq: 1000
+save_freq: 10000
+loss_weighting:
+  MSE: 10.0
+  CE: 1.0
+output_dir: outputs/ph2d_pi05

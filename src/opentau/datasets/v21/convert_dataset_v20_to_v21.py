@@ -146,7 +146,7 @@ def convert_dataset(
     if (dataset.root / STATS_PATH).is_file:
         (dataset.root / STATS_PATH).unlink()
 
-    hub_api = HfApi()
+    hub_api = HfApi()/
     if hub_api.file_exists(
         repo_id=dataset.repo_id, filename=STATS_PATH, revision=branch, repo_type="dataset"
     ):

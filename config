@@ -1,0 +1,112 @@
+Host 10.15.88.84
+  HostName 10.15.88.84
+  Port 22229
+  User root
+
+Host xsuper
+  HostName 10.15.88.84
+  Port 22
+  User xsuper
+
+Host duzt
+  HostName 10.15.88.84
+  Port 22
+  User duzt
+
+Host 10.19.125.53
+  HostName 10.19.125.53
+  User aloha
+
+
+Host bastion
+HostName 223.167.85.129
+Port 5188
+User Shkjtest01
+IdentityFile ~/.ssh/id_ed25519
+IdentitiesOnly yes
+
+Host L20
+HostName 172.26.0.45
+User root
+Port 22229
+ProxyJump bastion
+IdentityFile ~/.ssh/id_ed25519
+IdentitiesOnly yes
+ForwardAgent yes
+
+Host H20
+HostName 172.26.0.45
+User root
+Port 22
+ProxyJump bastion
+IdentityFile ~/.ssh/id_ed25519
+IdentitiesOnly yes
+ForwardAgent yes
+
+Host nc58-dzt
+HostName 172.26.0.47
+User root
+Port 22347
+ProxyJump bastion
+IdentityFile ~/.ssh/id_ed25519
+IdentitiesOnly yes
+ForwardAgent yes
+
+Host nc14-duzt
+  HostName 172.16.0.27 
+  User root
+  ProxyJump bastion
+  ForwardAgent yes
+  Port 22347
+
+Host bastion
+HostName 223.167.85.129
+Port 5188
+User Shkjtest01
+IdentityFile ~/.ssh/id_ed25519
+IdentitiesOnly yes
+
+Host nc17-duzt
+  HostName 172.16.0.33
+  User root
+  ProxyJump bastion
+  ForwardAgent yes
+  Port 22347
+
+Host nc12-duzt22
+  HostName 172.16.0.23
+  User root
+  ProxyJump bastion
+  ForwardAgent yes
+  Port 22374
+
+Host nc17-duzt22
+  HostName 172.16.0.33
+  User root
+  ProxyJump bastion
+  ForwardAgent yes
+  Port 22374
+
+Host nc17
+  HostName 172.16.0.33 
+  User user
+  ProxyJump bastion
+  ForwardAgent yes
+
+Host nc12
+  HostName 172.16.0.23
+  User user
+  ProxyJump bastion
+  ForwardAgent yes
+
+Host nc14
+  HostName 172.16.0.27
+  User user
+  ProxyJump bastion
+  ForwardAgent yes
+
+Host nc06
+  HostName 172.16.0.11
+  User user
+  ProxyJump bastion
+  ForwardAgent yes

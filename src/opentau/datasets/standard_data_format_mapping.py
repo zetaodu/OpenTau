@@ -235,4 +235,11 @@ DATA_FEATURES_NAME_MAPPING = {
         "prompt": "task",
         "response": "response",
     },
+    "duzetao/ph2d_20dim_v21_video": {
+        "camera0": "observation.images.left",
+        # "camera1": "observation.images.right",
+        "state": "observation.state",
+        "actions": "action",
+        "prompt": "task",
+    },
 }

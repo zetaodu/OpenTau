@@ -120,6 +120,13 @@ def update_policy(
 
 @parser.wrap()
 def train(cfg: TrainPipelineConfig):
+    # Set OPENTAU_BREAK_AT_START=1 in the environment to stop here under the debugger.
+    # Default: only LOCAL_RANK==0 stops (set OPENTAU_BREAK_ALL_RANKS=1 to stop every rank).
+    # if os.environ.get("OPENTAU_BREAK_AT_START") == "1":
+    #     _break_all = os.environ.get("OPENTAU_BREAK_ALL_RANKS") == "1"
+    #     if _break_all or os.environ.get("LOCAL_RANK", "0") == "0":
+    #         breakpoint()
+
     cfg.validate()
 
     accelerator_kwargs = {
@@ -139,7 +146,7 @@ def train(cfg: TrainPipelineConfig):
 
     logging.info(pformat(cfg.to_dict()))
 
-    if accelerator.is_main_process:
+    if accelerator.is_main_process: #主进程上的说明性日志与 W&B
         accelerator_config = encode_accelerator_state_dict(accelerator.state.__dict__)
         logging.info(pformat(accelerator_config))
 
@@ -178,7 +185,7 @@ def train(cfg: TrainPipelineConfig):
     else:
         logging.info("Anomaly detection is disabled.")
 
-    logging.info("Creating dataset")
+    logging.info("Creating dataset") #加载数据 duzetao
     if cfg.val_freq > 0:
         train_dataset, val_dataset = make_dataset_mixture(cfg)
     else:
@@ -209,7 +216,7 @@ def train(cfg: TrainPipelineConfig):
         logging.info(f"{num_learnable_params=} ({format_big_number(num_learnable_params)})")
         logging.info(f"{num_total_params=} ({format_big_number(num_total_params)})")
 
-    if cfg.val_freq > 0:
+    if cfg.val_freq > 0: #dataloader
         train_dataloader = train_dataset.get_dataloader()
         val_dataloader = val_dataset.get_dataloader()
         policy, optimizer, train_dataloader, val_dataloader, lr_scheduler = accelerator.prepare(
@@ -222,7 +229,7 @@ def train(cfg: TrainPipelineConfig):
         )
     train_dl_iter = cycle(train_dataloader)
 
-    # Register the LR scheduler for checkpointing
+    # Register the LR scheduler for checkpointing  scheduler 进 checkpoint + 恢复训练
     accelerator.register_for_checkpointing(lr_scheduler)
 
     if cfg.resume:
@@ -234,11 +241,11 @@ def train(cfg: TrainPipelineConfig):
         step = load_training_state(cfg.checkpoint_path)
         logging.info(f"Resuming training from checkpoint {cfg.checkpoint_path}")
 
-    policy.train()
+    policy.train() #进入训练模式 policy.train()： dropout 等按训练行为打开。
 
     # setup metrics tracker to average metrics over the logging interval
-    train_metrics = {
-        "loss": AverageMeter("total_loss", ":.3f"),
+    train_metrics = {# 下面搭一套 AverageMeter + MetricsTracker，用来在两次 log 之间累积 loss、lr、grad norm 等，
+        "loss": AverageMeter("total_loss", ":.3f"),# 主进程上更新（具体在 update_policy 里写进去）。
         "mse_loss": AverageMeter("mse_loss", ":.3f"),
         "ce_loss": AverageMeter("ce_loss", ":.3f"),
         "l1_loss": AverageMeter("l1_loss", ":.3f"),
@@ -255,7 +262,7 @@ def train(cfg: TrainPipelineConfig):
     if accelerator.is_main_process:
         logging.info("Start offline training on a fixed dataset")
 
-    for _ in range(step, cfg.steps):
+    for _ in range(step, cfg.steps): #主训练循环（265–280 行）——核心
         for _ in range(cfg.gradient_accumulation_steps):
             with accelerator.accumulate(policy) if cfg.gradient_accumulation_steps > 1 else nullcontext():
                 logging.debug(f"{step=}, {accelerator.sync_gradients=}")
@@ -274,16 +281,16 @@ def train(cfg: TrainPipelineConfig):
 
         # Note: eval and checkpoint happens *after* the `step`th training update has completed, so we
         # increment `step` here.
-        step += 1
+        step += 1 #内层循环跑完后，step += 1（284 行），表示「完成了一次完整的参数更新」。
         train_tracker.step()
-        is_log_step = cfg.log_freq > 0 and step % cfg.log_freq == 0
+        is_log_step = cfg.log_freq > 0 and step % cfg.log_freq == 0 #是否需要记录日志
         is_saving_step = (step % cfg.save_freq == 0 or step == cfg.steps) and cfg.save_checkpoint
-        is_eval_step = cfg.eval_freq > 0 and step % cfg.eval_freq == 0
+        is_eval_step = cfg.eval_freq > 0 and step % cfg.eval_freq == 0 #是否需要评估
         is_val_step = cfg.val_freq > 0 and step % cfg.val_freq == 0
 
         # Only `train_tracker` on the main process keeps useful statistics,
         #  because we guarded it with if accelerator.is_main_process in the `update_policy` function.
-        if is_log_step and accelerator.is_main_process:
+        if is_log_step and accelerator.is_main_process: #按步数决定要不要 log
             logging.info(train_tracker)
             log_dict = train_tracker.to_dict(use_avg=True)
             accelerator.log({"Training/Loss": log_dict["loss"]}, step=step)
@@ -296,7 +303,7 @@ def train(cfg: TrainPipelineConfig):
             accelerator.log({"Training/Num Samples": log_dict["samples"]}, step=step)
             train_tracker.reset_averages()
 
-        if is_saving_step:
+        if is_saving_step: #按步数决定要不要保存checkpoint
             # TODO: investigate whether this barrier is needed
             accelerator.wait_for_everyone()
             checkpoint_dir = get_step_checkpoint_dir(cfg.output_dir, cfg.steps, step)
@@ -315,7 +322,7 @@ def train(cfg: TrainPipelineConfig):
 
             accelerator.wait_for_everyone()
 
-        if is_val_step:
+        if is_val_step: #按步数决定要不要评估
             policy.eval()
             val_metrics = {
                 "loss": AverageMeter("val_total_loss", ":.3f"),
@@ -381,7 +388,7 @@ def train(cfg: TrainPipelineConfig):
             # other processes wait for the main process to finish saving
             accelerator.wait_for_everyone()
 
-        if is_eval_step and eval_envs:
+        if is_eval_step and eval_envs: #按步数决定要不要仿真里评测
             step_id = get_step_identifier(step, cfg.steps)
             logging.info(f"Eval policy at step {step}")
             with (
@@ -439,7 +446,7 @@ def train(cfg: TrainPipelineConfig):
             # Some processes might be slower than others
             accelerator.wait_for_everyone()
 
-    if cfg.eval_freq > 0 and eval_envs:
+    if cfg.eval_freq > 0 and eval_envs: #关掉仿真环境、通知 Accelerate 训练结束、主进程打一行「训练结束」。
         close_envs(eval_envs)
 
     accelerator.end_training()

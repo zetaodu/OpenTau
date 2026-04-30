@@ -215,7 +215,7 @@ def pad_discrete_tokens(tokens: list[list[int]], max_length: int) -> tuple[np.nd
     discrete_action_masks = []
     for token in tokens:
         if len(token) > max_length:
-            logging.warning(
+            logging.debug(
                 f"Discrete action token length {len(token)} is greater than max_length {max_length}, truncating"
             )
             discrete_action_tokens.append(np.array(token[:max_length]))
@@ -264,7 +264,7 @@ class PI05Policy(PreTrainedPolicy):
             config.output_features, config.normalization_mapping, dataset_stats
         )
 
-        self.language_tokenizer = AutoTokenizer.from_pretrained("google/paligemma-3b-pt-224")
+        self.language_tokenizer = AutoTokenizer.from_pretrained("/data/TensorAuto_pi05_base/paligemma-3b-pt-224")
 
         self.discrete_action_processor = AutoProcessor.from_pretrained(
             "physical-intelligence/fast", trust_remote_code=True
@@ -693,7 +693,7 @@ class PI05Policy(PreTrainedPolicy):
         state = batch["state"]
         state_cpu = state.to(device="cpu", dtype=torch.float32)
         if torch.any(state_cpu < -1.0) or torch.any(state_cpu > 1.0):
-            logging.warning(
+            logging.debug(
                 f"State values are not normalized between -1 and 1. Min: {state_cpu.min().item()}, Max: {state_cpu.max().item()}"
             )
         state_clipped = torch.clamp(state_cpu, -1.0, 1.0)
@@ -913,7 +913,7 @@ class PI05FlowMatching(nn.Module):
         self.time_mlp_in = nn.Linear(self.config.proj_width, self.config.proj_width)
         self.time_mlp_out = nn.Linear(self.config.proj_width, self.config.proj_width)
 
-        self.language_tokenizer = AutoTokenizer.from_pretrained("google/paligemma-3b-pt-224")
+        self.language_tokenizer = AutoTokenizer.from_pretrained("/data/TensorAuto_pi05_base/paligemma-3b-pt-224")
 
         self._init_model()
 
