@@ -36,19 +36,22 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F  # noqa: N812
-from einops import rearrange, repeat
+from einops import rearrange
 from torch import Tensor, nn
 from transformers import AutoProcessor, AutoTokenizer
 
 from opentau.configs.policies import PreTrainedConfig
 from opentau.configs.types import NormalizationMode
+from opentau.datasets.grounding.tokenizer_utils import ensure_loc_tokens
 from opentau.policies.normalize import Normalize, Unnormalize
+from opentau.policies.normalize import resolve_num_datasets as _num_datasets
 from opentau.policies.pi06.configuration_pi06 import PI06Config
 from opentau.policies.pi06.gemma3_with_expert import (
     Gemma3WithExpertConfig,
     Gemma3WithExpertModel,
 )
 from opentau.policies.pretrained import PreTrainedPolicy, T
+from opentau.policies.utils import PerSampleLoss, ce_per_sample, flow_matching_masked_mse
 from opentau.utils.accelerate_utils import get_proc_accelerator
 from opentau.utils.utils import get_safe_dtype
 
@@ -220,41 +223,69 @@ class PI06Policy(PreTrainedPolicy):
     def __init__(
         self,
         config: PI06Config,
-        dataset_stats: dict[str, dict[str, Tensor]] | None = None,
+        per_dataset_stats: list[dict[str, dict[str, Tensor]]] | None = None,
+        dataset_names: list[str] | None = None,
     ):
         """Initializes the PI06Policy.
 
         Args:
             config: `PI06Config` instance.
-            dataset_stats: Optional dataset statistics for input/output
-                normalization; otherwise expected to be loaded via
-                `load_state_dict` before the policy runs.
+            per_dataset_stats: Ordered list of per-dataset stat dicts used to
+                fill the stacked Normalize/Unnormalize buffers.
+            dataset_names: Ordered list parallel to ``per_dataset_stats``.
         """
         super().__init__(config)
         config.validate_features()
         self.config = config
 
-        self.normalize_inputs = Normalize(config.input_features, config.normalization_mapping, dataset_stats)
+        num_datasets = _num_datasets(per_dataset_stats, dataset_names, config)
+        self.normalize_inputs = Normalize(
+            config.input_features,
+            config.normalization_mapping,
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
+        )
         self.normalize_targets = Normalize(
-            config.output_features, config.normalization_mapping, dataset_stats
+            config.output_features,
+            config.normalization_mapping,
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
         )
         self.normalize_discrete_actions = Normalize(
-            config.output_features, {"ACTION": NormalizationMode.MIN_MAX}, dataset_stats
+            config.output_features,
+            {"ACTION": NormalizationMode.MIN_MAX},
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
         )
         self.unnormalize_outputs = Unnormalize(
-            config.output_features, config.normalization_mapping, dataset_stats
+            config.output_features,
+            config.normalization_mapping,
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
         )
 
-        # π0.6 uses Gemma 3's tokenizer. We fall back to the paligemma tokenizer
-        # only if the Hub download fails at module import time in an offline CI,
-        # so users still get a useful error rather than silent drift.
+        # π0.6 uses Gemma 3's tokenizer. The same instance is shared with the
+        # inner `PI06FlowMatching` so vocab extension happens exactly once and
+        # token IDs cannot drift between the two layers (e.g. if anyone
+        # introduces a non-deterministic adder, two independent loads at
+        # different revisions, or reorders the calls). The single
+        # `ensure_loc_tokens` call inside the inner ctor extends both this
+        # tokenizer and resizes the model embeddings together.
         self.language_tokenizer = AutoTokenizer.from_pretrained("google/gemma-3-4b-pt")
 
         self.discrete_action_processor = AutoProcessor.from_pretrained(
-            "physical-intelligence/fast", trust_remote_code=True
+            config.discrete_action_tokenizer_path, trust_remote_code=True
         )
         discrete_action_vocab_size = getattr(self.discrete_action_processor, "vocab_size", None)
-        self.model = PI06FlowMatching(config, discrete_action_vocab_size=discrete_action_vocab_size)
+        self.model = PI06FlowMatching(
+            config,
+            discrete_action_vocab_size=discrete_action_vocab_size,
+            language_tokenizer=self.language_tokenizer,
+        )
 
         self.reset()
 
@@ -304,6 +335,10 @@ class PI06Policy(PreTrainedPolicy):
 
         acc = get_proc_accelerator()
         is_main_process = acc.is_main_process if acc else True
+        # Populated inside the try block when skip_normalization_weights fires;
+        # used outside the try/except to gate the inf-buffer guard so the
+        # ValueError is not swallowed by the broad except below.
+        stripped_keys: frozenset[str] = frozenset()
         try:
             if is_main_process:
                 print(f"Loading model from: {pretrained_name_or_path}")
@@ -348,25 +383,50 @@ class PI06Policy(PreTrainedPolicy):
             if remap_count > 0 and is_main_process:
                 print(f"Remapped {remap_count} state dict keys")
 
+            # Promote legacy single-dataset Normalize/Unnormalize buffers from
+            # `(*feat_shape,)` to the new `(1, *feat_shape)` stacked layout so pre-PR
+            # checkpoints load via `model.load_state_dict(...)`. Always run
+            # (outside the `if remap_count > 0` block) — promotion is needed
+            # whether or not any other keys were renamed.
+            model._promote_legacy_norm_buffers_in_state_dict(remapped_state_dict)
+
+            # Strip saved normalize/unnormalize buffers when the user opted in
+            # via config.skip_normalization_weights — see PreTrainedConfig and
+            # PreTrainedPolicy._strip_normalization_buffers_from_state_dict.
+            remapped_state_dict, stripped_keys = cls._strip_normalization_buffers_from_state_dict(
+                remapped_state_dict, model.config, is_main_process=is_main_process
+            )
             missing_keys, unexpected_keys = model.load_state_dict(remapped_state_dict, strict=False)
-            if missing_keys and is_main_process:
-                print(f"Missing keys when loading state dict: {len(missing_keys)} keys")
-                for key in missing_keys[:20]:
+
+            # Hide deliberately-stripped buffer keys from the missing-keys
+            # warning so the noisy log does not directly contradict the INFO
+            # logged just above. ``stripped_keys`` is empty when the flag is
+            # off, so this is a no-op for default loads.
+            unintended_missing = [key for key in missing_keys if key not in stripped_keys]
+
+            if unintended_missing and is_main_process:
+                print(f"Missing keys when loading state dict: {len(unintended_missing)} keys")
+                for key in unintended_missing[:20]:
                     print(f"  - {key}")
-                if len(missing_keys) > 20:
-                    print(f"  ... and {len(missing_keys) - 20} more")
+                if len(unintended_missing) > 20:
+                    print(f"  ... and {len(unintended_missing) - 20} more")
             if unexpected_keys and is_main_process:
                 print(f"Unexpected keys when loading state dict: {len(unexpected_keys)} keys")
                 for key in unexpected_keys[:20]:
                     print(f"  - {key}")
                 if len(unexpected_keys) > 20:
                     print(f"  ... and {len(unexpected_keys) - 20} more")
-            if not missing_keys and not unexpected_keys and is_main_process:
+            if not unintended_missing and not unexpected_keys and is_main_process:
                 print("All keys loaded successfully!")
 
         except Exception as e:
             if is_main_process:
                 print(f"Warning: Could not remap state dict keys: {e}")
+
+        # Outside the try/except so the ValueError is not swallowed by the
+        # broad except above. The helper no-ops when ``stripped_keys`` is
+        # empty (flag was off or the try block bailed before the strip ran).
+        cls._assert_normalize_buffers_initialized(model, stripped_keys=stripped_keys)
 
         return model
 
@@ -469,7 +529,12 @@ class PI06Policy(PreTrainedPolicy):
             delay = torch.tensor(delay, dtype=torch.long, device=batch["state"].device)
             actions = self.sample_actions(batch, noise=noise, action_prefix=action_prefix, delay=delay)
             actions = rearrange(actions, "b c d -> c b d")
-            self._action_queue.extend(actions[delay:])
+            # Execute only the first n_action_steps of the predicted chunk, then
+            # re-query with fresh observations (receding horizon). The config guard
+            # (n_action_steps < chunk_size => max_delay == 0 => delay == 0) keeps this
+            # slice in range and exactly n_action_steps long; when n_action_steps ==
+            # chunk_size it clamps to actions[delay:] (unchanged behaviour).
+            self._action_queue.extend(actions[delay : delay + self.config.n_action_steps])
             assert len(self._action_queue) == self.config.n_action_steps, (
                 f"Action queue must have {self.config.n_action_steps} actions"
             )
@@ -495,7 +560,8 @@ class PI06Policy(PreTrainedPolicy):
                 f"Delay must be None or between 0 and {self.config.max_delay}"
             )
 
-        batch = self.normalize_inputs(batch)
+        dataset_index = self._resolve_dataset_index(batch)
+        batch = self.normalize_inputs(batch, dataset_index)
 
         images, img_masks = self.prepare_images(batch)
         lang_tokens, lang_masks = self.prepare_language(batch)
@@ -508,7 +574,7 @@ class PI06Policy(PreTrainedPolicy):
             actions_shape = (bsize, self.config.chunk_size, self.config.max_action_dim)
             action_prefix = torch.zeros(actions_shape, dtype=lang_tokens.dtype, device=lang_tokens.device)
         else:
-            action_prefix = self.normalize_targets({"actions": action_prefix})["actions"]
+            action_prefix = self.normalize_targets({"actions": action_prefix}, dataset_index)["actions"]
             action_prefix = F.pad(action_prefix, (0, 0, 0, self.config.chunk_size - action_prefix.shape[1]))
 
         actions = self.model.sample_actions(
@@ -517,16 +583,26 @@ class PI06Policy(PreTrainedPolicy):
 
         original_action_dim = self.config.action_feature.shape[0]
         actions = actions[:, :, :original_action_dim]
-        actions = self.unnormalize_outputs({"actions": actions})["actions"]
+        actions = self.unnormalize_outputs({"actions": actions}, dataset_index)["actions"]
         return actions
 
     def forward(
-        self, batch: dict[str, Tensor], noise: Tensor | None = None, time: Tensor | None = None
-    ) -> dict[str, Tensor]:
-        """Full training forward pass. Returns `{"MSE": ..., "CE": ...}`."""
-        batch = self.normalize_inputs(batch)
-        batch["discrete_actions"] = self.normalize_discrete_actions(dict(batch))["actions"]
-        batch = self.normalize_targets(batch)
+        self,
+        batch: dict[str, Tensor],
+        noise: Tensor | None = None,
+        time: Tensor | None = None,
+        return_per_sample: bool = False,
+    ) -> dict[str, Tensor | PerSampleLoss]:
+        """Full training forward pass. Returns `{"MSE": ..., "CE": ...}`.
+
+        When ``return_per_sample`` is True, also returns ``MSE_per_sample`` /
+        ``CE_per_sample`` (:class:`PerSampleLoss`) for the validation
+        per-(dataset, control_mode) breakdown; the scalar losses are unchanged.
+        """
+        dataset_index = self._resolve_dataset_index(batch)
+        batch = self.normalize_inputs(batch, dataset_index)
+        batch["discrete_actions"] = self.normalize_discrete_actions(dict(batch), dataset_index)["actions"]
+        batch = self.normalize_targets(batch, dataset_index)
 
         images, img_masks = self.prepare_images(batch)
         lang_tokens, lang_masks = self.prepare_language(batch)
@@ -548,11 +624,15 @@ class PI06Policy(PreTrainedPolicy):
             time,
             discrete_actions,
             discrete_action_masks,
+            real_action_dim=batch.get("real_action_dim"),
+            return_per_sample=return_per_sample,
         )
 
-        mse_loss = losses["MSE"]
-        ce_loss = losses["CE"]
-        return {"MSE": mse_loss, "CE": ce_loss}
+        out: dict[str, Tensor | PerSampleLoss] = {"MSE": losses["MSE"], "CE": losses["CE"]}
+        if return_per_sample:
+            out["MSE_per_sample"] = losses["MSE_per_sample"]
+            out["CE_per_sample"] = losses["CE_per_sample"]
+        return out
 
     # Preprocessing helpers (state discretization, image resize, etc.)
 
@@ -710,12 +790,22 @@ class PI06FlowMatching(nn.Module):
     └──────────────────────────────────────────┘
     """
 
-    def __init__(self, config: PI06Config, discrete_action_vocab_size: int | None = None):
+    def __init__(
+        self,
+        config: PI06Config,
+        discrete_action_vocab_size: int | None = None,
+        language_tokenizer: AutoTokenizer | None = None,
+    ):
         """Initializes the PI06FlowMatching model.
 
         Args:
             config: `PI06Config` instance.
             discrete_action_vocab_size: FAST tokenizer vocabulary size.
+            language_tokenizer: Optional pre-loaded Gemma 3 tokenizer to share
+                with the enclosing `PI06Policy`. When ``None`` (e.g. unit tests
+                that construct the inner module directly) the tokenizer is
+                loaded here. Either way, the same instance is used by both
+                layers — there is no second copy to fall out of sync.
         """
         super().__init__()
         self.config = config
@@ -726,6 +816,7 @@ class PI06FlowMatching(nn.Module):
             attention_implementation=self.config.attention_implementation,
             discrete_action_vocab_size=discrete_action_vocab_size,
             dropout=self.config.dropout,
+            gradient_checkpointing=self.config.gradient_checkpointing,
         )
         self.gemma3_with_expert = Gemma3WithExpertModel(gemma3_with_expert_config)
 
@@ -736,7 +827,20 @@ class PI06FlowMatching(nn.Module):
         self.time_mlp_in = nn.Linear(self.config.proj_width, self.config.proj_width)
         self.time_mlp_out = nn.Linear(self.config.proj_width, self.config.proj_width)
 
-        self.language_tokenizer = AutoTokenizer.from_pretrained("google/gemma-3-4b-pt")
+        if language_tokenizer is None:
+            language_tokenizer = AutoTokenizer.from_pretrained("google/gemma-3-4b-pt")
+        self.language_tokenizer = language_tokenizer
+        # π0.6 uses Gemma 3, whose stock tokenizer does NOT carry the 1024
+        # <loc0000>..<loc1023> grounding tokens that PaliGemma reserves. We
+        # unconditionally extend the vocab here so any grounding/VQA training
+        # data containing loc tokens flows through the same response_ce_loss
+        # path as on PaliGemma backbones. The new embedding rows are random-
+        # init under a forked, fixed-seed RNG (see `ensure_loc_tokens`); there
+        # is NO PaliGemma loc-embedding transfer. The resize must happen after
+        # `Gemma3WithExpertModel(...)` has already loaded the public Gemma 3
+        # weights (above), so the original 256K rows survive and only the 1024
+        # new rows are freshly initialized.
+        ensure_loc_tokens(self.language_tokenizer, model=self.gemma3_with_expert.gemma3)
 
     def sample_noise(self, shape: tuple[int, ...], device: torch.device | str) -> Tensor:
         """Standard Gaussian noise (float32)."""
@@ -793,8 +897,10 @@ class PI06FlowMatching(nn.Module):
         embs.append(lang_emb)
         pad_masks.append(lang_masks)
         num_lang_embs = lang_emb.shape[1]
-        # Language tokens continue the image block (bidirectional within prefix).
-        att_masks += [0] * num_lang_embs
+        # Language tokens use causal attention per the π0.6 model card §2:
+        # "use causal attention among the text tokens" — an explicit divergence
+        # from π0.5, whose language tokens shared the image block bidirectionally.
+        att_masks += [1] * num_lang_embs
 
         if response_tokens is not None:
             response_emb = self.gemma3_with_expert.embed_language_tokens(response_tokens)
@@ -854,8 +960,12 @@ class PI06FlowMatching(nn.Module):
         pad_masks.append(action_mask)
         # Start a new bidirectional block for the action tokens. The leading `1`
         # breaks the prefix-to-suffix block boundary, the following `0`s keep
-        # all action tokens inside one bidirectional group.
-        att_masks += [1] + ([0] * (self.config.n_action_steps - 1))
+        # all action tokens inside one bidirectional group. The block spans the full
+        # chunk_size (= the noise/x_t length); n_action_steps is the execution horizon
+        # applied later in select_action, not the number of action tokens. Using
+        # n_action_steps here would mismatch the chunk_size-length pad mask and crash
+        # make_att_2d_masks when n_action_steps < chunk_size.
+        att_masks += [1] + ([0] * (self.config.chunk_size - 1))
 
         embs = torch.cat(embs, dim=1)
         pad_masks = torch.cat(pad_masks, dim=1)
@@ -879,7 +989,9 @@ class PI06FlowMatching(nn.Module):
         time: Tensor | None = None,
         discrete_actions: Tensor | None = None,
         discrete_action_masks: Tensor | None = None,
-    ) -> dict[str, Tensor]:
+        real_action_dim: Tensor | None = None,
+        return_per_sample: bool = False,
+    ) -> dict[str, Tensor | PerSampleLoss]:
         """Full training forward pass. Returns `{"MSE": ..., "CE": ...}`."""
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
             images,
@@ -941,9 +1053,12 @@ class PI06FlowMatching(nn.Module):
         action_expert_position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
 
         # Knowledge Insulation: block gradients from the action expert into the VLM.
-        for layer_idx in past_key_values:
-            past_key_values[layer_idx]["key_states"] = past_key_values[layer_idx]["key_states"].detach()
-            past_key_values[layer_idx]["value_states"] = past_key_values[layer_idx]["value_states"].detach()
+        if self.config.knowledge_insulation:
+            for layer_idx in past_key_values:
+                past_key_values[layer_idx]["key_states"] = past_key_values[layer_idx]["key_states"].detach()
+                past_key_values[layer_idx]["value_states"] = past_key_values[layer_idx][
+                    "value_states"
+                ].detach()
 
         (_, suffix_out), _ = self.gemma3_with_expert.forward(
             attention_mask=action_expert_2d_attention_mask,
@@ -955,21 +1070,23 @@ class PI06FlowMatching(nn.Module):
             adarms_cond=[None, adarms_cond],
         )
 
-        suffix_out = suffix_out[:, -self.config.n_action_steps :]
+        # Supervise the whole chunk the model was trained to predict. n_action_steps
+        # is the inference-time execution horizon only and must not truncate the
+        # training target (chunk_size is the prediction horizon).
+        suffix_out = suffix_out[:, -self.config.chunk_size :]
         v_t = self.action_out_proj(suffix_out)
         v_t = v_t.to(dtype=torch.float32)
 
-        mse_loss = F.mse_loss(u_t, v_t, reduction="none")
-
-        postfix_mask = rearrange(torch.logical_not(prefix_mask), "b c -> b c 1")
-        if actions_is_pad is not None:
-            in_episode_bound = ~actions_is_pad
-            in_episode_bound = rearrange(in_episode_bound, "b c -> b c 1")
-            postfix_mask = torch.logical_and(postfix_mask, in_episode_bound)
-        mse_loss = mse_loss * postfix_mask
-        mse_loss = mse_loss[:, :, : self.config.max_action_dim]
-        postfix_mask_expanded = repeat(postfix_mask, "b c 1 -> b c d", d=mse_loss.shape[-1])
-        mse_loss = mse_loss.sum() / (postfix_mask_expanded.sum() + 1e-8)
+        mse_result = flow_matching_masked_mse(
+            u_t=u_t,
+            v_t=v_t,
+            prefix_mask=prefix_mask,
+            actions_is_pad=actions_is_pad,
+            max_action_dim=self.config.max_action_dim,
+            real_action_dim=real_action_dim,
+            return_per_sample=return_per_sample,
+        )
+        mse_loss, mse_per_sample = mse_result if return_per_sample else (mse_result, None)
 
         # Discrete-action cross-entropy (FAST tokens) via the dedicated head.
         batch_size_da, seq_len = discrete_actions.shape
@@ -986,6 +1103,9 @@ class PI06FlowMatching(nn.Module):
         )
         discrete_action_is_pad = ~discrete_action_masks
         discrete_action_ce_loss = discrete_action_ce_loss * ~discrete_action_is_pad
+        discrete_action_ce_per_sample = (
+            ce_per_sample(discrete_action_ce_loss, ~discrete_action_is_pad) if return_per_sample else None
+        )
         discrete_action_ce_loss = discrete_action_ce_loss.mean()
 
         # Optional response-token cross-entropy (via Gemma 3's shared lm_head).
@@ -1006,11 +1126,27 @@ class PI06FlowMatching(nn.Module):
             )
             response_is_pad = ~response_masks
             response_ce_loss = response_ce_loss * ~response_is_pad[:, response_slice]
+            response_ce_per_sample = (
+                ce_per_sample(response_ce_loss, ~response_is_pad[:, response_slice])
+                if return_per_sample
+                else None
+            )
             response_ce_loss = response_ce_loss.mean()
         else:
             response_ce_loss = torch.tensor(0.0, device=mse_loss.device)
+            response_ce_per_sample = None
 
-        return {"MSE": mse_loss, "CE": discrete_action_ce_loss + response_ce_loss}
+        out: dict[str, Tensor | PerSampleLoss] = {
+            "MSE": mse_loss,
+            "CE": discrete_action_ce_loss + response_ce_loss,
+        }
+        if return_per_sample:
+            ce_ps = discrete_action_ce_per_sample
+            if response_ce_per_sample is not None:
+                ce_ps = ce_ps + response_ce_per_sample
+            out["MSE_per_sample"] = mse_per_sample
+            out["CE_per_sample"] = ce_ps
+        return out
 
     def _gemma3_lm_head(self):
         """Return the language-modeling head of the Gemma 3 backbone, regardless
@@ -1129,7 +1265,10 @@ class PI06FlowMatching(nn.Module):
             adarms_cond=[None, adarms_cond],
         )
         suffix_out = outputs_embeds[1]
-        suffix_out = suffix_out[:, -self.config.n_action_steps :]
+        # Denoise the full chunk_size chunk so v_t matches x_t in the Euler step.
+        # n_action_steps (execution horizon) is applied later in select_action, not
+        # at decode time.
+        suffix_out = suffix_out[:, -self.config.chunk_size :]
         v_t = self.action_out_proj(suffix_out)
         v_t = v_t.to(dtype=torch.float32)
         return v_t

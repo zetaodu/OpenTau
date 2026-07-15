@@ -20,7 +20,7 @@ huggingface = "https://huggingface.co/TensorAuto"
 
 [project]
 name = "opentau"
-version = "0.4.0"
+version = "0.10.0"
 description = "OpenTau: Tensor's VLA Training Infrastructure for Real-World Robotics in Pytorch"
 authors = [
     { name = "Shuheng Liu", email = "wish1104@icloud.com" },
@@ -66,9 +66,9 @@ dependencies = [
     "rerun-sdk>=0.21.0",
     "termcolor>=2.4.0",
     "torch>=2.7.1",
-    "torchcodec>=0.4.0, <0.5.0; sys_platform != 'win32' and (sys_platform != 'linux' or (platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'armv7l')) and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
+    "torchcodec>=0.10.0, <0.11.0; sys_platform != 'win32' and (sys_platform != 'linux' or (platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'armv7l')) and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
     "torchvision>=0.22.1",
-    "wandb>=0.16.3",
+    "wandb>=0.27.0",
     "zarr>=2.17.0",
     "scikit-learn>=1.7.1",
     "onnx>=1.18.0",
@@ -76,7 +76,7 @@ dependencies = [
     "onnxruntime-gpu>=1.22.0 ; ((sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'x86_64'))) ",
     "onnxscript>=0.3.1",
     "onnx-ir>=0.1.4",
-    "transformers==4.53.3",
+    "transformers>=4.57,<4.58",
     "scipy>=1.15.2",
     "pytest>=8.1.0",
     "pytest-cov>=5.0.0",
@@ -94,6 +94,8 @@ dependencies = [
     "rosbags>=0.10.4",
     "openai>=2.16.0",
     "python-dotenv>=1.2.1",
+    "anthropic>=0.55.0",
+    "google-genai>=1.0.0",
 ]
 
 [project.scripts]
@@ -105,6 +107,7 @@ opentau-dataset-viz = "opentau.scripts.launch:visualize"
 [project.optional-dependencies]
 dev = ["pre-commit>=3.7.0",
     "debugpy>=1.8.1",
+    "py-spy>=0.4.0",
     "pytest>=8.1.0",
     "pytest-cov>=5.0.0",
     "pyserial>=3.5",
@@ -116,24 +119,45 @@ dev = ["pre-commit>=3.7.0",
     "myst-parser>=4.0.0",
 ]
 libero = [
-    "cmake<4",
     "ninja",
     "bddl==1.0.1",
     "easydict==1.9",
     "future==0.18.2",
     "matplotlib>=3.5.3",
+    "egl-probe",
     "robomimic==0.2.0",
-    "robosuite==1.4.0",
+    # robosuite 1.5.2 (composite-controller framework) so LIBERO shares a venv with
+    # RoboCasa. Sourced from a pinned robosuite *master* commit (see [tool.uv.sources])
+    # because robocasa needs MujocoEnv(load_model_on_init=...), added on master after
+    # the 1.5.2 PyPI release; master still self-reports "1.5.2" so this pin matches.
+    # The LIBERO fork (1.5 controller API, see load_arm_controller_config) is validated
+    # on this commit; robomimic 0.2.0 does not pin robosuite, so it co-installs unchanged.
+    "robosuite==1.5.2",
     "thop==0.1.1.post2209072238",
     "mujoco>=3.3.5",
-    "PyOpenGL==3.1.7",
+    # pyopengl-accelerate ships a Cython C-extension compiled against a specific
+    # numpy ABI: the 3.1.7 wheels are numpy-1 only and crash with "numpy.dtype
+    # size changed" under numpy 2.x (hit on the libero osmesa render path). 3.1.9+
+    # ship wheels rebuilt against numpy 2; keep PyOpenGL pinned in lockstep.
+    "PyOpenGL==3.1.10",
     "libero",
-    "numpy<2",
-    "gym>=0.25,<0.27",
-    "pyopengl-accelerate==3.1.7 ; sys_platform == 'linux'",
+    "pyopengl-accelerate==3.1.10 ; sys_platform == 'linux'",
     "mujoco>=3.1.6 ; sys_platform == 'linux'",
-    "pyopengl==3.1.7 ; sys_platform == 'linux'",
-    "numpy==1.26.4 ; sys_platform == 'linux'",
+    "pyopengl==3.1.10 ; sys_platform == 'linux'",
+]
+robocasa = [
+    # RoboCasa365 kitchen sim for simulated eval, co-installed on the shared
+    # robosuite-1.5 (master) stack from the `libero` extra. Uses the
+    # shuheng-liu/robocasa packaging fork (see [tool.uv.sources]) that drops
+    # upstream's lerobot==0.3.3 / tianshou / opencv-python / hidapi deps and loosens
+    # its numpy/numba/scipy/mujoco pins so it resolves in the shared lock (upstream's
+    # setup.py can't be `--no-deps`'d inside a uv lock). robosuite is not in robocasa's
+    # deps (installed separately), so pin it here matching `libero`. Kitchen assets
+    # (~5-10GB) are a separate runtime download:
+    # `python -m robocasa.scripts.download_kitchen_assets`.
+    "robocasa",
+    "robosuite==1.5.2",
+    "mujoco>=3.3.5",
 ]
 urdf = [
     "rerun-sdk>=0.28.2",
@@ -144,18 +168,45 @@ trt = [
 
 [tool.uv.sources]
 libero = { git = "https://github.com/shuheng-liu/LIBERO" , branch = "master" }  # the official libero repo is misconfigured for pip install with git
+# robomimic's egl_probe ships a CMakeLists with cmake_minimum_required(VERSION 2.8.12),
+# which CMake >= 4 rejects. This fork raises the floor to 3.5 so it builds on CMake 4
+# without pinning the build's cmake; the tag keeps the source reproducible.
+egl-probe = { git = "https://github.com/shuheng-liu/egl_probe", tag = "v1.0.1-cmake4" }
+# robocasa main needs robosuite *master* (MujocoEnv(load_model_on_init=...), added after
+# the 1.5.2 PyPI release); pin the exact commit for reproducibility. Master self-reports
+# version "1.5.2", which satisfies the `robosuite==1.5.2` pins in the extras above, and
+# LIBERO is validated to construct+step on this commit (so the shared stack still works).
+robosuite = { git = "https://github.com/ARISE-Initiative/robosuite", rev = "85abee228d1c43ab1939bce33028099945d453b4" }
+# OpenTau packaging fork of robocasa: drops upstream's lerobot==0.3.3 / tianshou /
+# opencv-python / hidapi deps and loosens its numpy/numba/scipy/mujoco pins + import-time
+# version asserts so it co-installs on the shared robosuite-1.5 / numpy-2 stack.
+robocasa = { git = "https://github.com/shuheng-liu/robocasa", rev = "f7db21c11f25408d3a59a5e878bb5c7ca9030c4d" }
 
-# libero depends on gym, which depends on numpy 1.x, while rerun only supports urdf in v0.28 which requires numpy 2.x
 [tool.uv]
-conflicts = [
-  [
-    { extra = "libero" },
-    { extra = "urdf" },
-  ],
-]
+# `extra-build-dependencies` injects a cmake wheel into egl-probe's PEP 517 build
+# isolation so `uv sync --extra libero` builds the egl_probe sdist without a system
+# cmake (a C/C++ toolchain is still required). egl_probe's CMakeLists floor was
+# raised to 3.5 in the fork, so the injected cmake is free to be 4.x. This key is
+# only honored by uv >= 0.8.4, which `required-version` enforces.
+required-version = ">=0.8.4"
+extra-build-dependencies = { egl-probe = ["cmake"] }
+# robosuite 1.5.2 hard-pins mink==0.0.5, which caps numpy<2.0.0 and would block
+# OpenTau's numpy-2 stack (core rerun-sdk, the urdf extra, and LIBERO itself all
+# require numpy>=2). mink is only used by robosuite's GR1 whole-body-IK controller,
+# imported under a try/except in robosuite/__init__.py — never on the OSC_POSE/Panda
+# path LIBERO uses. mink 0.0.10+ drops the numpy<2 cap while still needing only
+# mujoco>=3.1.6, so override robosuite's over-strict pin up to that line (no mujoco bump).
+override-dependencies = ["mink>=0.0.10,<0.1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+# Ship the custom flash-attention CUDA source so the kernel can be JIT-compiled
+# from an installed wheel (not just an editable/source checkout).
+"opentau.policies.flash_attn_cuda" = ["_csrc/*.cu", "_csrc/*.cuh", "_csrc/*.cpp", "_csrc/*.h"]
+# Ship the planner prompt library so installed (non-editable) wheels can load it.
+"opentau.planner" = ["prompts.yaml"]
 
 [tool.ruff]
 line-length = 110
@@ -189,6 +240,9 @@ default.extend-ignore-identifiers-re = [
     "pn",
     "ser",
     "ein",
+    # Qwen3-VL grid shape names (temporal/height/width): image_grid_thw, video_grid_thw, grid_thw.
+    ".*grid_thw.*",
+    "thw",
 ]
 
 [build-system]
@@ -198,5 +252,6 @@ build-backend = "setuptools.build_meta"
 [tool.pytest.ini_options]
 markers = [
     "slow: marks tests as slow (runtime > 1s).",
-    "gpu: marks tests as gpu (uses gpu)."
+    "gpu: marks tests as gpu (uses gpu).",
+    "network: marks tests that require live Hugging Face Hub access (excluded from the gating CPU run; run nightly in network_test.yml).",
 ]

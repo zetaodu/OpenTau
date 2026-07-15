@@ -59,7 +59,7 @@ def _build_encoder(*, num_frames: int, freeze_encoder: bool, dtype=torch.bfloat1
     """Build a SpaceTimeSiglipVideoEncoder wrapping a fresh PaliGemma's
     vision_tower + projector. Returns (encoder, full_paligemma, vision_tower,
     projector) so the caller can keep references alive and assert on params."""
-    from opentau.policies.pi05_mem.video_encoder import SpaceTimeSiglipVideoEncoder
+    from opentau.policies.pi07.video_encoder import SpaceTimeSiglipVideoEncoder
 
     full, vision_tower, projector = _load_paligemma(dtype=dtype)
     if freeze_encoder:
@@ -68,7 +68,7 @@ def _build_encoder(*, num_frames: int, freeze_encoder: bool, dtype=torch.bfloat1
     encoder = SpaceTimeSiglipVideoEncoder(
         vision_tower=vision_tower,
         multi_modal_projector=projector,
-        num_frames=num_frames,
+        max_num_frames=num_frames,
         spacetime_layer_stride=4,
     ).to("cuda")
     return encoder, full, vision_tower, projector
@@ -232,7 +232,7 @@ def test_policy_end_to_end_cuda():
     }
 
     print("[e2e] device=cuda dtype=bfloat16 pretrained_path=None n_obs_steps=4")
-    policy = PI05MemPolicy(config, dataset_stats=dataset_stats).to(device="cuda", dtype=torch.bfloat16)
+    policy = PI05MemPolicy(config, per_dataset_stats=[dataset_stats]).to(device="cuda", dtype=torch.bfloat16)
 
     batch_size = 1
     batch = {

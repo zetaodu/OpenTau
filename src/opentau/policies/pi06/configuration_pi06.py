@@ -44,12 +44,24 @@ class PI06Config(PreTrainedConfig):
 
     Args:
         n_obs_steps: Number of observation steps to use. Defaults to 1.
-        chunk_size: Size of the action chunk. Defaults to 50.
-        n_action_steps: Number of action steps to predict. Defaults to 50.
+        chunk_size: Trained action-chunk length, i.e. the prediction horizon the model
+            always decodes at inference. Upper bound for n_action_steps. Defaults to 50.
+        n_action_steps: Inference execution horizon -- how many actions from each
+            predicted chunk are executed before the policy re-queries with fresh
+            observations. Must be <= chunk_size. Defaults to 50.
         normalization_mapping: Mapping of feature names to normalization modes.
         max_state_dim: Maximum dimension for state vectors. Defaults to 32.
         max_action_dim: Maximum dimension for action vectors. Defaults to 32.
         predict_response: Whether to predict the response. Defaults to False.
+            Enabling this is required to reproduce the paper's hierarchical
+            design (π0.6 model card §1: "preserves the hierarchical design of
+            π0.5, providing high-level subtask prediction and low-level action
+            generation"). When False, π0.6 reduces to a flat low-level-only
+            model. The default is False because most LeRobot-style datasets do
+            not carry subtask annotations. The same field is also used to
+            supervise VQA / grounding-style textual targets during co-training
+            (this is why the field is named "response" rather than "subtask" —
+            it covers both uses, matching the π0.5 pretraining recipe).
         resize_imgs_with_padding: Target image size. Defaults to (448, 448).
         empty_cameras: Number of empty camera inputs to add. Defaults to 0.
             π0.6 pre-training uses up to 4 cameras (base + 2 wrist + optional
@@ -62,7 +74,10 @@ class PI06Config(PreTrainedConfig):
         dropout: Dropout rate. Defaults to 0.1.
         num_steps: Number of flow matching denoising steps. Defaults to 5
             (halved from π0.5's 10, giving ~63 ms per chunk on an H100).
-        attention_implementation: "eager" or "fa2". Defaults to "eager".
+        attention_implementation: "eager", "sdpa", or "fa2". Defaults to "eager".
+            "sdpa" dispatches to ``torch.nn.functional.scaled_dot_product_attention``
+            (typically 2-3x faster on A100 + bf16). "fa2" is accepted for backward
+            compatibility but logs a warning and falls back to eager.
         freeze_vision_encoder: Whether to freeze the vision encoder. Defaults to True.
         train_expert_only: Whether to train only the expert module. Defaults to False.
         optimizer_lr: AdamW learning rate. Defaults to 2.5e-5.
@@ -109,6 +124,12 @@ class PI06Config(PreTrainedConfig):
     # Maximum length of the action tokens
     discrete_action_max_length: int = 32
 
+    # HF repo id or local path for the FAST action tokenizer
+    # (``AutoProcessor.from_pretrained(..., trust_remote_code=True)``).
+    # Override to use a tokenizer specialized to your mixture (see
+    # ``opentau.scripts.fit_fast_tokenizer``).
+    discrete_action_tokenizer_path: str = "physical-intelligence/fast"
+
     # Projector width matches the π0.6 action expert hidden size.
     proj_width: int = 1280
 
@@ -127,6 +148,24 @@ class PI06Config(PreTrainedConfig):
     # Finetuning settings
     freeze_vision_encoder: bool = True
     train_expert_only: bool = False
+
+    # Knowledge insulation (π0.5): when True (default), the prefix/VLM KV cache
+    # is detached before the action expert reads it, so the flow-matching action
+    # loss does NOT backpropagate into the VLM backbone. Set False to let the
+    # action gradient flow into the VLM (end-to-end action training). Default
+    # True preserves existing behavior and is what current checkpoints expect.
+    knowledge_insulation: bool = True
+
+    # Wrap each interleaved transformer-layer forward in torch.utils.checkpoint
+    # to trade ~25-33%% same-batch compute for a large slice of activation memory
+    # per rank, typically netting +10-25%% throughput once the freed memory is
+    # spent on a larger per-rank batch. Only supported with distributed_type=
+    # MULTI_GPU (DDP), NO (single process), or DeepSpeed ZeRO-1/2 — src/opentau/
+    # scripts/train.py raises if the accelerator's distributed_type is anything
+    # else (ZeRO-3, FSDP) because pi06's custom interleaved per-layer forward
+    # does not wire up the backend-specific activation-checkpointing hooks
+    # those strategies require. Defaults to False (no ckpt, lowest risk).
+    gradient_checkpointing: bool = False
 
     # Training presets
     optimizer_lr: float = 2.5e-5
@@ -155,6 +194,15 @@ class PI06Config(PreTrainedConfig):
         if self.max_delay > self.chunk_size:
             raise ValueError(
                 f"The max delay must be less than or equal to the chunk size. Got {self.max_delay} for `max_delay` and {self.chunk_size} for `chunk_size`."
+            )
+
+        if self.n_action_steps < self.chunk_size and self.max_delay != 0:
+            raise ValueError(
+                "A shortened execution horizon (n_action_steps < chunk_size) is not yet "
+                "supported together with real-time inference delay (max_delay > 0); they "
+                "would entangle the action-queue prefix logic. Got "
+                f"n_action_steps={self.n_action_steps}, chunk_size={self.chunk_size}, "
+                f"max_delay={self.max_delay}."
             )
 
     def validate_features(self) -> None:

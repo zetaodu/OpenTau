@@ -64,7 +64,10 @@ class _DummyBaseDataset(BaseDataset):
         response_drop_prob=0.0,
         metadata_drop_all_prob=0.0,
         metadata_drop_each_prob=0.0,
+        emit_fps=False,
+        action_freq: float | None = None,
         meta_info: dict | None = None,
+        meta_fps: int = 30,
     ):
         torch.utils.data.Dataset.__init__(self)
         self.resolution = resolution
@@ -79,10 +82,21 @@ class _DummyBaseDataset(BaseDataset):
         self.response_drop_prob = response_drop_prob
         self.metadata_drop_all_prob = metadata_drop_all_prob
         self.metadata_drop_each_prob = metadata_drop_each_prob
+        self.emit_fps = emit_fps
+        # Mirrors `BaseDataset._action_freq` (mixture-level `action_freq`).
+        # When set, `_emit_optional_keys` emits this value as the effective
+        # fps instead of `meta.fps` — matching the rate that
+        # `resolve_delta_timestamps` resampled the chunk to.
+        self._action_freq = action_freq
         self.enable_optional_key_dropout = True
         # Stub meta surface so _to_standard_data_format can read robot_type /
         # control_mode without instantiating a real LeRobotDatasetMetadata.
-        self.meta = SimpleNamespace(info=meta_info if meta_info is not None else {})
+        # `fps` mirrors `LeRobotDatasetMetadata.fps` so `_emit_optional_keys`
+        # can populate the new `fps` / `fps_is_pad` sample keys.
+        self.meta = SimpleNamespace(
+            info=meta_info if meta_info is not None else {},
+            fps=meta_fps,
+        )
 
     def _get_feature_mapping_key(self) -> str:
         return _TEST_MAPPING_KEY
@@ -113,7 +127,7 @@ def _raw_item(dataset: _DummyBaseDataset) -> dict:
         "next_memory_raw": "next_mem",
         "mistake_raw": 1,
         "quality_raw": 4,
-        "speed_raw": 1500,
+        "speed_raw": 50,
         **{f"subgoal{k}_raw": _make_dummy_subgoal(h, w) for k in range(dataset.num_cams)},
     }
 
@@ -158,7 +172,7 @@ class TestAllProbsZero:
         assert "memory_is_pad" not in standard_item
         assert "next_memory_is_pad" not in standard_item
 
-        assert standard_item["speed"].item() == 1500
+        assert standard_item["speed"].item() == 50
         assert standard_item["speed_is_pad"].item() is False
         assert standard_item["mistake"].item() is True
         assert standard_item["mistake_is_pad"].item() is False
@@ -182,11 +196,19 @@ class TestAllProbsZero:
 
 
 class TestForcedDropouts:
-    def test_history_drop_zeros_state(self):
+    def test_history_drop_marks_pad_keeps_state_content(self):
+        """history_state_drop marks the history padded but does NOT zero ``state``.
+
+        Zeroing a raw state would normalize to ``-mean/std`` downstream, so the
+        dropped history is instead zeroed *after* normalization inside the
+        policy. At the dataset level the state content is left intact and only
+        ``obs_history_is_pad`` flips to all-True.
+        """
         ds = _DummyBaseDataset(history_state_drop_prob=1.0)
         standard_item = _prepopulate_standard_item(ds)
+        original_state = standard_item["state"].clone()
         ds._emit_optional_keys(_raw_item(ds), standard_item)
-        assert torch.all(standard_item["state"] == 0)
+        assert torch.equal(standard_item["state"], original_state)
         assert standard_item["obs_history_is_pad"].all().item() is True
 
     def test_history_drop_zeros_historical_cameras_when_temporal(self):
@@ -211,6 +233,10 @@ class TestForcedDropouts:
             # Current frame is left intact.
             assert torch.all(standard_item[f"camera{k}"][-1] == 1)
         assert standard_item["obs_history_is_pad"].all().item() is True
+        # State is NOT zeroed at the dataset level (a raw zero would normalize to
+        # -mean/std); the dropped history is zeroed post-normalization in the
+        # policy. Every temporal state step stays intact here.
+        assert torch.all(standard_item["state"] == 1)
 
     def test_absent_subgoal_raw_marks_all_slots_padded(self):
         """If ``_load_subgoal_frames`` dropped (returned {}), every subgoal{k}
@@ -320,11 +346,18 @@ class TestDropoutDisabled:
         ds.resolution = (8, 8)
         ds.episode_lengths = {0: 100}
         ds.segment_starts_by_episode = {0: _np.array([0])}
+        ds.episode_data_index = {
+            "from": torch.tensor([0], dtype=torch.long),
+            "to": torch.tensor([100], dtype=torch.long),
+        }
+        ds.epi2idx = {0: 0}
         ds.meta = SimpleNamespace(
             video_keys=["camera0"],
+            image_keys=[],
+            camera_keys=["camera0"],
             episodes={0: {"segments": [0]}},
             fps=30,
-            info={"subgoals": {"subgoal0": "camera0"}},  # opt in to subgoal loading
+            info={},
         )
         monkeypatch.setattr(type(ds), "_get_feature_mapping_key", lambda self: mapping_key)
 
@@ -369,9 +402,11 @@ class TestDropoutDisabled:
         ds.segment_starts_by_episode = {0: _np.array([0])}
         ds.meta = SimpleNamespace(
             video_keys=["camera0"],
+            image_keys=[],
+            camera_keys=["camera0"],
             episodes={0: {"segments": [0]}},
             fps=30,
-            info={"subgoals": {"subgoal0": "camera0"}},  # opt in so the drop path is exercised
+            info={},
         )
         monkeypatch.setattr(type(ds), "_get_feature_mapping_key", lambda self: mapping_key)
 
@@ -383,28 +418,32 @@ class TestDropoutDisabled:
         out = ds._load_subgoal_frames(0, 0)
         assert out == {}, "drop should return an empty dict and skip decoding"
 
-    def test_missing_subgoals_key_in_info_returns_empty(self, monkeypatch):
-        """Default state: info.json has no ``subgoals`` key, so no subgoals load."""
+    def test_no_cameras_returns_empty(self, monkeypatch):
+        """Datasets with no camera keys still short-circuit to ``{}`` so
+        :meth:`BaseDataset._emit_optional_keys` can mark every subgoal slot
+        padded.
+        """
         from types import SimpleNamespace
 
         import numpy as _np
 
         import opentau.datasets.lerobot_dataset as _ld
 
-        mapping_key = "_tests/subgoal_missing_info_key"
+        mapping_key = "_tests/subgoal_no_cameras"
         _ld.DATA_FEATURES_NAME_MAPPING[mapping_key] = {"camera0": "camera0"}
 
         ds = _ld.LeRobotDataset.__new__(_ld.LeRobotDataset)
         ds.enable_optional_key_dropout = False
         ds.subgoal_end_of_segment_prob = 1.0
         ds.subgoal_drop_prob = 0.0
-        ds.num_cams = 1
+        ds.num_cams = 0
         ds.resolution = (8, 8)
         ds.episode_lengths = {0: 100}
         ds.segment_starts_by_episode = {0: _np.array([0])}
-        # No "subgoals" key in info — mirrors every production LeRobot dataset today.
         ds.meta = SimpleNamespace(
-            video_keys=["camera0"],
+            video_keys=[],
+            image_keys=[],
+            camera_keys=[],
             episodes={0: {"segments": [0]}},
             fps=30,
             info={},
@@ -412,11 +451,141 @@ class TestDropoutDisabled:
         monkeypatch.setattr(type(ds), "_get_feature_mapping_key", lambda self: mapping_key)
 
         def _fail_query_videos(self, query_ts, ep_idx):
-            raise AssertionError("_query_videos must not be called when info has no 'subgoals'")
+            raise AssertionError("_query_videos must not be called when no cameras are present")
 
         monkeypatch.setattr(type(ds), "_query_videos", _fail_query_videos)
 
         assert ds._load_subgoal_frames(0, 0) == {}
+
+    def test_subgoals_load_without_info_subgoals_key(self, monkeypatch):
+        """Always-on behavior: info.json with no ``subgoals`` key still
+        triggers subgoal loading from the camera streams.
+
+        Pins the deliberate removal of the prior opt-in gate so a future
+        refactor doesn't silently restore it.
+        """
+        from types import SimpleNamespace
+
+        import numpy as _np
+
+        import opentau.datasets.lerobot_dataset as _ld
+
+        mapping_key = "_tests/subgoal_no_info_key"
+        _ld.DATA_FEATURES_NAME_MAPPING[mapping_key] = {"camera0": "camera0"}
+
+        ds = _ld.LeRobotDataset.__new__(_ld.LeRobotDataset)
+        ds.enable_optional_key_dropout = False
+        ds.subgoal_end_of_segment_prob = 0.0
+        ds.subgoal_drop_prob = 0.0
+        ds.num_cams = 1
+        ds.resolution = (8, 8)
+        ds.episode_lengths = {0: 100}
+        ds.segment_starts_by_episode = {0: _np.array([0])}
+        ds.episode_data_index = {
+            "from": torch.tensor([0], dtype=torch.long),
+            "to": torch.tensor([100], dtype=torch.long),
+        }
+        ds.epi2idx = {0: 0}
+        # info.json deliberately omits "subgoals" — mirrors every legacy
+        # LeRobot dataset that pre-dates this PR.
+        ds.meta = SimpleNamespace(
+            video_keys=["camera0"],
+            image_keys=[],
+            camera_keys=["camera0"],
+            episodes={0: {"segments": [0]}},
+            fps=30,
+            info={},
+        )
+        monkeypatch.setattr(type(ds), "_get_feature_mapping_key", lambda self: mapping_key)
+
+        called: list = []
+
+        def _fake_query_videos(self, query_ts, ep_idx):
+            called.append(dict(query_ts))
+            return {"camera0": torch.zeros((3, *self.resolution))}
+
+        monkeypatch.setattr(type(ds), "_query_videos", _fake_query_videos)
+
+        out = ds._load_subgoal_frames(0, 0)
+        assert "subgoal0_raw" in out
+        assert len(called) == 1, "video decode fired exactly once for the single camera"
+
+    def test_image_dtype_fallback_uses_absolute_row_index(self, monkeypatch):
+        """``image``-dtype cameras read from the parquet rows of
+        ``hf_dataset`` instead of decoding a video. The lookup index must be
+        ``ep_start + subgoal_frame`` — the absolute row in the table — not
+        the within-episode index.
+        """
+        from types import SimpleNamespace
+
+        import numpy as _np
+
+        import opentau.datasets.lerobot_dataset as _ld
+
+        mapping_key = "_tests/subgoal_image_dtype"
+        _ld.DATA_FEATURES_NAME_MAPPING[mapping_key] = {"camera0": "camera0"}
+
+        ds = _ld.LeRobotDataset.__new__(_ld.LeRobotDataset)
+        ds.enable_optional_key_dropout = False
+        ds.subgoal_end_of_segment_prob = 0.0
+        ds.subgoal_drop_prob = 0.0
+        ds.num_cams = 1
+        ds.resolution = (8, 8)
+        # Episode 1 starts at absolute row 100, length 50.
+        ep_start_abs = 100
+        ep_len = 50
+        ds.episode_lengths = {1: ep_len}
+        ds.segment_starts_by_episode = {1: _np.array([0])}
+        ds.episode_data_index = {
+            "from": torch.tensor([0, ep_start_abs], dtype=torch.long),
+            "to": torch.tensor([ep_start_abs, ep_start_abs + ep_len], dtype=torch.long),
+        }
+        ds.epi2idx = {0: 0, 1: 1}
+        ds.meta = SimpleNamespace(
+            video_keys=[],
+            image_keys=["camera0"],
+            camera_keys=["camera0"],
+            episodes={1: {"segments": [0]}},
+            fps=10,
+            info={},
+        )
+        monkeypatch.setattr(type(ds), "_get_feature_mapping_key", lambda self: mapping_key)
+
+        # Pin the within-episode subgoal index so the test asserts a known
+        # absolute row.
+        within_ep_subgoal = 7
+
+        def _fake_sample(self, ep_idx, frame_in_ep, *, at_end_of_segment):
+            assert ep_idx == 1 and frame_in_ep == 0
+            return within_ep_subgoal
+
+        monkeypatch.setattr(type(ds), "_sample_subgoal_frame", _fake_sample)
+
+        # Stub hf_dataset to capture the row index requested and return a
+        # sentinel tensor identifying that row.
+        sentinel_payload = torch.full((3, 8, 8), 0.42, dtype=torch.float32)
+        hf_calls: list[int] = []
+
+        class _HFStub:
+            def __getitem__(self, idx):
+                hf_calls.append(idx)
+                return {"camera0": sentinel_payload}
+
+        ds.hf_dataset = _HFStub()
+
+        def _fail_query_videos(self, query_ts, ep_idx):
+            raise AssertionError("_query_videos must not be called for image-dtype cameras")
+
+        monkeypatch.setattr(type(ds), "_query_videos", _fail_query_videos)
+
+        out = ds._load_subgoal_frames(1, 0)
+
+        assert hf_calls == [ep_start_abs + within_ep_subgoal], (
+            f"image-dtype subgoal lookup used the wrong row: got {hf_calls}, "
+            f"expected [{ep_start_abs + within_ep_subgoal}]"
+        )
+        assert "subgoal0_raw" in out
+        assert torch.equal(out["subgoal0_raw"], sentinel_payload)
 
 
 # Default collate tolerates a batch with mixed _is_pad flags.
@@ -539,3 +708,180 @@ class TestRobotTypeControlMode:
         out = ds._to_standard_data_format(_full_raw_item(ds))
         assert type(out["robot_type"]) is str
         assert type(out["control_mode"]) is str
+
+
+# `fps` is emitted as an intrinsic dataset property — always present (non-pad)
+# when `emit_fps=True`, omitted entirely when `emit_fps=False` (the default).
+# Unlike speed / quality / mistake / robot_type / control_mode it does NOT
+# participate in any of the `metadata_drop_*_prob` dropout rolls.
+
+
+class TestFpsEmission:
+    def test_fps_emitted_with_meta_fps_value(self):
+        ds = _DummyBaseDataset(num_cams=1, emit_fps=True, meta_fps=20)
+        out = ds._to_standard_data_format(_full_raw_item(ds))
+        assert out["fps"].dtype == torch.long
+        assert out["fps"].item() == 20
+        assert out["fps_is_pad"].item() is False
+
+    def test_fps_emitted_as_torch_long_dtype(self):
+        ds = _DummyBaseDataset(num_cams=1, emit_fps=True, meta_fps=50)
+        out = ds._to_standard_data_format(_full_raw_item(ds))
+        assert out["fps"].dtype == torch.long
+
+    def test_fps_omitted_when_emit_fps_false(self):
+        # The default — pre-PR behaviour preserved.
+        ds = _DummyBaseDataset(num_cams=1, emit_fps=False, meta_fps=20)
+        out = ds._to_standard_data_format(_full_raw_item(ds))
+        assert "fps" not in out
+        assert "fps_is_pad" not in out
+
+    def test_fps_omitted_by_default(self):
+        """The fixture default mirrors production: ``emit_fps=False`` ⇒ no fps keys."""
+        ds = _DummyBaseDataset(num_cams=1, meta_fps=20)
+        out = ds._to_standard_data_format(_full_raw_item(ds))
+        assert "fps" not in out
+        assert "fps_is_pad" not in out
+
+    def test_fps_unaffected_by_metadata_drop_all_prob(self):
+        # fps is intrinsic to the dataset, not a noisy label — it must NOT
+        # participate in `metadata_drop_*_prob` rolls.
+        ds = _DummyBaseDataset(
+            num_cams=1,
+            emit_fps=True,
+            meta_fps=15,
+            metadata_drop_all_prob=1.0,
+            metadata_drop_each_prob=1.0,
+        )
+        out = ds._to_standard_data_format(_full_raw_item(ds))
+        # Other metadata fields are dropped — but fps stays.
+        assert out["speed_is_pad"].item() is True
+        assert out["quality_is_pad"].item() is True
+        assert out["mistake_is_pad"].item() is True
+        assert out["robot_type"] == ""
+        assert out["control_mode"] == ""
+        assert out["fps"].item() == 15
+        assert out["fps_is_pad"].item() is False
+
+    def test_fps_unaffected_by_disabled_dropout(self):
+        # `enable_optional_key_dropout=False` (the val-subset path) must keep
+        # the same emit behavior — fps is gated by `emit_fps`, not by dropout.
+        ds = _DummyBaseDataset(
+            num_cams=1,
+            emit_fps=True,
+            meta_fps=25,
+            metadata_drop_all_prob=1.0,
+            metadata_drop_each_prob=1.0,
+        )
+        ds.enable_optional_key_dropout = False
+        out = ds._to_standard_data_format(_full_raw_item(ds))
+        assert out["fps"].item() == 25
+        assert out["fps_is_pad"].item() is False
+
+    def test_default_collate_stacks_mixed_fps(self):
+        """Heterogeneous-fps batches (different datasets in a mixture) must
+        collate cleanly: the per-sample `fps` tensors become a (B,) long
+        tensor and `fps_is_pad` becomes a (B,) bool tensor."""
+        from torch.utils.data import default_collate
+
+        ds_a = _DummyBaseDataset(num_cams=1, emit_fps=True, meta_fps=30)
+        ds_b = _DummyBaseDataset(num_cams=1, emit_fps=True, meta_fps=50)
+        item_a = ds_a._to_standard_data_format(_full_raw_item(ds_a))
+        item_b = ds_b._to_standard_data_format(_full_raw_item(ds_b))
+        batch = default_collate([item_a, item_b])
+        assert batch["fps"].dtype == torch.long
+        assert batch["fps"].tolist() == [30, 50]
+        assert batch["fps_is_pad"].tolist() == [False, False]
+
+    def test_fps_reports_action_freq_when_resampling(self):
+        """When the mixture sets `action_freq`, every chunk is nearest-neighbor
+        resampled to that rate by `resolve_delta_timestamps`. The emitted
+        `fps` must reflect the *effective* rate of the resampled chunk, not
+        the dataset's native rate — otherwise the prefix tells the model a
+        different timing than the chunk actually carries.
+        """
+        # Dataset is natively 50 Hz, but the mixture pins everything to 30 Hz.
+        ds = _DummyBaseDataset(num_cams=1, emit_fps=True, meta_fps=50, action_freq=30.0)
+        out = ds._to_standard_data_format(_full_raw_item(ds))
+        assert out["fps"].item() == 30
+        assert out["fps_is_pad"].item() is False
+
+    def test_fps_reports_native_when_action_freq_none(self):
+        """When `action_freq is None` (no resampling), the chunk runs at the
+        dataset's native rate — that's what gets emitted."""
+        ds = _DummyBaseDataset(num_cams=1, emit_fps=True, meta_fps=50, action_freq=None)
+        out = ds._to_standard_data_format(_full_raw_item(ds))
+        assert out["fps"].item() == 50
+        assert out["fps_is_pad"].item() is False
+
+
+# VQA datasets have no temporal axis — `DatasetMetadata.fps` returns ``None``
+# on the base class (and on ``VQADatasetMetadata``, which inherits via ``pass``).
+# `_emit_optional_keys` must catch that and emit ``fps=0, fps_is_pad=True``
+# instead of crashing on ``int(None)`` — otherwise any heterogeneous mixture
+# with ``emit_fps=True`` crashes at the first VQA sample fetch. (Under the
+# default ``emit_fps=False`` the path is a no-op; these tests opt in to
+# exercise the heterogeneous-batch behaviour explicitly.)
+
+
+class TestFpsEmissionVQA:
+    def test_base_metadata_fps_returns_none(self):
+        """``DatasetMetadata.fps`` is ``None`` for non-LeRobot datasets."""
+        from opentau.datasets.lerobot_dataset import DatasetMetadata, VQADatasetMetadata
+
+        assert DatasetMetadata().fps is None
+        assert VQADatasetMetadata().fps is None
+
+    def test_vqa_metadata_emits_pad_row(self):
+        """A dataset whose ``meta.fps`` is ``None`` (i.e. a VQA dataset) must
+        still produce a complete sample dict so heterogeneous batches stay
+        schema-aligned. The fps row is padded out as
+        ``fps=0, fps_is_pad=True`` (mirroring the speed/quality/mistake pad
+        shape) — the policy's ``prepare_metadata`` then drops the ``FPS:``
+        segment for that sample.
+        """
+        from opentau.datasets.lerobot_dataset import VQADatasetMetadata
+
+        ds = _DummyBaseDataset(num_cams=1, emit_fps=True)
+        ds.meta = VQADatasetMetadata(info={"features": {}})
+        out = ds._to_standard_data_format(_full_raw_item(ds))
+        assert "fps" in out and "fps_is_pad" in out
+        assert out["fps"].dtype == torch.long
+        assert out["fps"].item() == 0
+        assert out["fps_is_pad"].item() is True
+
+    def test_vqa_pad_ignores_action_freq(self):
+        """Even when the mixture sets ``action_freq``, a VQA sample emits
+        pad — VQA has no actions to be at any rate, so reporting
+        ``action_freq`` would be misleading."""
+        from opentau.datasets.lerobot_dataset import VQADatasetMetadata
+
+        ds = _DummyBaseDataset(num_cams=1, emit_fps=True, action_freq=30.0)
+        ds.meta = VQADatasetMetadata(info={"features": {}})
+        out = ds._to_standard_data_format(_full_raw_item(ds))
+        assert out["fps"].item() == 0
+        assert out["fps_is_pad"].item() is True
+
+    def test_heterogeneous_vla_vqa_collate(self):
+        """The pad-row trick keeps batches schema-aligned across a
+        VLA + VQA mixture: default_collate stacks fps into a ``(B,)`` long
+        tensor and fps_is_pad into a ``(B,)`` bool tensor with the
+        per-sample on/off correctly set.
+        """
+        from torch.utils.data import default_collate
+
+        from opentau.datasets.lerobot_dataset import VQADatasetMetadata
+
+        # LeRobot-shaped sample.
+        ds_vla = _DummyBaseDataset(num_cams=1, emit_fps=True, meta_fps=30)
+        item_vla = ds_vla._to_standard_data_format(_full_raw_item(ds_vla))
+
+        # VQA-shaped sample (same dummy class, real VQA metadata).
+        ds_vqa = _DummyBaseDataset(num_cams=1, emit_fps=True)
+        ds_vqa.meta = VQADatasetMetadata(info={"features": {}})
+        item_vqa = ds_vqa._to_standard_data_format(_full_raw_item(ds_vqa))
+
+        batch = default_collate([item_vla, item_vqa])
+        assert batch["fps"].dtype == torch.long
+        assert batch["fps"].tolist() == [30, 0]
+        assert batch["fps_is_pad"].tolist() == [False, True]

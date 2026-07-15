@@ -30,6 +30,8 @@ from opentau.datasets.dataset_mixture import (
     pad_vector,
 )
 from opentau.datasets.factory import make_dataset
+from tests.fixtures.constants import DUMMY_REPO_ID
+from tests.utils import retry_on_hf_flakiness
 
 
 class TestPadVector:
@@ -85,9 +87,18 @@ class TestDatasetMixtureMetadata:
         metadata_mixture = DatasetMixtureMetadata(train_pipeline_config, metadatas, dataset_weights)
 
         assert metadata_mixture.cfg == train_pipeline_config
-        assert "state" in metadata_mixture.stats
-        assert "actions" in metadata_mixture.stats
-        assert "camera0" in metadata_mixture.stats
+        # `per_dataset_stats` replaces the previously-aggregated `stats` dict;
+        # there is one entry per underlying dataset, each carrying the standard
+        # feature set after `_to_standard_data_format` normalization.
+        assert len(metadata_mixture.per_dataset_stats) == 1
+        assert "state" in metadata_mixture.per_dataset_stats[0]
+        assert "actions" in metadata_mixture.per_dataset_stats[0]
+        assert "camera0" in metadata_mixture.per_dataset_stats[0]
+        # `dataset_names` defaults to the underlying repo_ids when the caller
+        # doesn't override (the WeightedDatasetMixture path supplies its own
+        # deduplicated list).
+        assert metadata_mixture.dataset_names == [lerobot_dataset_metadata.repo_id]
+        assert metadata_mixture.dataset_name_to_index == {lerobot_dataset_metadata.repo_id: 0}
 
     @patch("opentau.datasets.dataset_mixture.DATA_FEATURES_NAME_MAPPING")
     def test_to_standard_data_format(self, mock_name_mapping, train_pipeline_config):
@@ -217,13 +228,34 @@ class TestWeightedDatasetMixture:
         mixture = WeightedDatasetMixture(train_pipeline_config, datasets, dataset_weights, action_freq)
 
         assert mixture.cfg == train_pipeline_config
-        assert mixture.datasets == datasets
+        # `mixture.datasets` is the list of `_TaggedDataset` wrappers (not the
+        # raw user-supplied datasets); compare on `len` and verify the
+        # wrappers expose the underlying `.meta`.
+        assert len(mixture.datasets) == len(datasets)
+        for wrapped, original in zip(mixture.datasets, datasets, strict=True):
+            assert wrapped.meta is original.meta
         assert mixture.dataset_weights == dataset_weights
         assert mixture.action_freq == action_freq
         assert len(mixture.dataset_names) == 5
         assert mixture.concatenated_dataset is not None
         assert mixture.sample_weights is not None
         assert mixture.meta is not None
+
+    @pytest.mark.slow  # 1 sec
+    def test_init_action_freq_none(self, train_pipeline_config, datasets_factory):
+        """``action_freq=None`` is accepted (mixed-frequency mixtures) and the
+        attribute round-trips as ``None``.
+
+        Companion to the signature change made alongside PR #324: the
+        constructor previously annotated ``action_freq: float`` but
+        ``DatasetMixtureConfig.action_freq`` is ``float | None`` and
+        ``make_dataset_mixture`` forwards ``None`` through. Keep this test
+        green if the param ever gets narrowed back to ``float``.
+        """
+        datasets = datasets_factory(2)
+        dataset_weights = [1.0 / len(datasets)] * len(datasets)
+        mixture = WeightedDatasetMixture(train_pipeline_config, datasets, dataset_weights, action_freq=None)
+        assert mixture.action_freq is None
 
     def test_init_empty_datasets(self, train_pipeline_config):
         """Test initialization with empty dataset list."""
@@ -282,6 +314,33 @@ class TestWeightedDatasetMixture:
         assert weights is not None
         assert torch.sum(weights) == 0
 
+    @pytest.mark.slow  # 2 sec
+    def test_calculate_sample_weights_skips_empty_member(self, train_pipeline_config, datasets_factory):
+        """A zero-length member contributes no samples even with a positive weight.
+
+        This is the validation-mixture shape produced when a dataset opts out of
+        validation via `DatasetConfig.val_split_ratio=0.0`: `make_dataset` still
+        returns a `(train, val)` tuple whose val half is an empty `Subset`, which
+        gets appended to the val mixture. `_calculate_sample_weights` skips
+        length-0 datasets, so an explicit non-zero mixture weight on that member
+        has no effect — the opt-out works on the explicit-weights path too, not
+        only the inferred-weights path.
+        """
+        full, to_empty = datasets_factory(2)
+        # An empty Subset with `.meta` mirrors what `make_dataset` builds for a
+        # 0.0 val split (random_split(..., [len, 0]) + meta deep-copy).
+        empty = torch.utils.data.Subset(to_empty, [])
+        empty.meta = to_empty.meta
+
+        mixture = WeightedDatasetMixture(train_pipeline_config, [full, empty], [0.5, 0.5], 30.0)
+        weights = mixture._calculate_sample_weights()
+
+        assert weights is not None
+        # Only the non-empty member contributes samples; the empty member is
+        # skipped despite its 0.5 weight.
+        assert len(weights) == len(full)
+        assert torch.all(weights > 0)
+
     def test_get_dataloader_success(self, train_pipeline_config, datasets_factory):
         """Test successful dataloader creation."""
         mixture = WeightedDatasetMixture(train_pipeline_config, datasets_factory(2), [0.7, 0.3], 30.0)
@@ -291,6 +350,34 @@ class TestWeightedDatasetMixture:
         assert dataloader is not None
         assert dataloader.batch_size == train_pipeline_config.batch_size
         assert dataloader.num_workers == train_pipeline_config.num_workers
+
+    def test_get_combined_val_dataloader(self, train_pipeline_config, datasets_factory):
+        """One deterministic sequential loader over the whole mixture (the
+        validation path): every sample is scored exactly once, in order.
+
+        The loader serves ``concatenated_dataset`` — the same ``_TaggedDataset``-
+        wrapped mixture ``get_dataloader`` uses — so each sample carries the
+        ``dataset_index`` / ``dataset_repo_id`` provenance the validation loop
+        buckets on (the wrapper injection is covered by the integration tests
+        below). Coverage and order are asserted via the sampler (pure Python),
+        avoiding a fetch through the fake fixture's non-picklable worker dataset."""
+        datasets = datasets_factory(2)
+        mixture = WeightedDatasetMixture(train_pipeline_config, datasets, [0.7, 0.3], 30.0)
+
+        dataloader = mixture.get_combined_val_dataloader()
+
+        assert dataloader is not None
+        assert dataloader.batch_size == train_pipeline_config.dataloader_batch_size
+        # Serves the tagged concat mixture (so provenance keys ride along).
+        assert dataloader.dataset is mixture.concatenated_dataset
+        # Sequential + deterministic: no weighted/random sampler, nothing dropped.
+        assert isinstance(dataloader.sampler, torch.utils.data.SequentialSampler)
+        assert dataloader.drop_last is False
+
+        total = sum(len(ds) for ds in mixture.datasets)
+        assert len(dataloader.dataset) == total
+        # Every sample exactly once, in concat order — this is what the loader iterates.
+        assert list(dataloader.sampler) == list(range(total))
 
     @pytest.mark.slow  # 1 sec
     def test_get_dataloader_zero_weights_error(self, train_pipeline_config, datasets_factory):
@@ -349,6 +436,8 @@ class TestWeightedDatasetMixtureIntegration:
         assert dataloader.num_workers == train_pipeline_config.num_workers
 
     @pytest.mark.slow  # ~3.5 min
+    @pytest.mark.network
+    @retry_on_hf_flakiness()
     def test_integration_basic_functionality_with_same_fps_as_dataset(self, train_pipeline_config):
         """Test that the mixture with same fps as datasets actually uses the samples from the datasets."""
         # Create dataset
@@ -389,6 +478,11 @@ class TestWeightedDatasetMixtureIntegration:
         # somehow this is faster than list(dataset[0])
         dataset_samples = [datasets[0][idx] for idx in range(len(datasets[0]))]
         dataloader_iter = iter(dataloader)
+        # The `_TaggedDataset` wrapper inside `WeightedDatasetMixture` adds two
+        # mixture-level identification keys to every sample; the raw
+        # `datasets[0][idx]` lookups below intentionally bypass that wrapper,
+        # so strip the wrapper-added keys before the content comparison.
+        wrapper_only_keys = {"dataset_repo_id", "dataset_index"}
         # sample from dataloader 20 times and check that the samples exist in the dataset
         for _ in range(20):
             sample = next(dataloader_iter)
@@ -399,6 +493,7 @@ class TestWeightedDatasetMixtureIntegration:
                 if isinstance(value, torch.Tensor)
                 else (value[0] if isinstance(value, list) and len(value) > 0 else value)
                 for key, value in sample.items()
+                if key not in wrapper_only_keys
             }
             assert any(are_tensor_dicts_equal(sample, item) for item in dataset_samples)
 
@@ -425,16 +520,21 @@ class TestWeightedDatasetMixtureIntegration:
 
     @pytest.mark.slow  # 1 sec
     def test_integration_metadata_aggregation(self, train_pipeline_config, datasets_factory):
-        """Test that metadata is properly aggregated from multiple datasets."""
+        """Test that per-dataset metadata is properly populated from multiple datasets."""
         datasets = datasets_factory(2)
         dataset_weights = [0.6, 0.4]
 
         mixture = WeightedDatasetMixture(train_pipeline_config, datasets, dataset_weights, 30.0)
 
-        # Verify aggregated metadata
+        # Verify per-dataset metadata (no cross-dataset aggregation any more —
+        # the policy stacks these along a per-sample axis instead).
         assert mixture.meta is not None
-        assert hasattr(mixture.meta, "stats")
+        assert hasattr(mixture.meta, "per_dataset_stats")
+        assert hasattr(mixture.meta, "dataset_names")
         assert hasattr(mixture.meta, "features")
+        assert len(mixture.meta.per_dataset_stats) == 2
+        assert mixture.meta.dataset_names == mixture.dataset_names
+        assert mixture.meta.dataset_name_to_index[mixture.dataset_names[0]] == 0
 
         # Verify features are properly configured
         features = mixture.meta.features
@@ -442,6 +542,36 @@ class TestWeightedDatasetMixtureIntegration:
         assert "actions" in features
         assert f"camera{train_pipeline_config.num_cams - 1}" in features
         assert f"camera{train_pipeline_config.num_cams}" not in features
+
+    @pytest.mark.slow
+    def test_norm_head_stats_use_selected_episodes(
+        self, train_pipeline_config, info_factory, episodes_stats_factory, lerobot_dataset_factory, tmp_path
+    ):
+        """per_norm_key_stats must pool SELECTED-episode stats, not the full on-disk set.
+
+        A corrupt episode left out of `episodes` would otherwise inflate the
+        norm-head std and under-scale every real channel of that head.
+        """
+        info = info_factory(total_episodes=3, total_frames=150, total_tasks=1)
+        episodes_stats = episodes_stats_factory(features=info["features"], total_episodes=3)
+        corrupt = episodes_stats[0]["stats"]["state"]["std"]
+        episodes_stats[0]["stats"]["state"]["std"] = [1000.0] * len(corrupt)
+
+        dataset = lerobot_dataset_factory(
+            root=tmp_path / "corrupt",
+            repo_id=DUMMY_REPO_ID,
+            total_episodes=3,
+            total_frames=150,
+            info=info,
+            episodes_stats=episodes_stats,
+            episodes=[1, 2],  # episode 0 (corrupt) is excluded from training
+        )
+        mixture = WeightedDatasetMixture(train_pipeline_config, [dataset], [1.0], 30.0)
+
+        # Real state dim is 6 (DUMMY_MOTOR_FEATURES); the mixture zero-pads the
+        # tail to max_state_dim, so compare only the real channels.
+        state_std = np.asarray(mixture.meta.per_norm_key_stats[0]["state"]["std"])
+        assert np.allclose(state_std[:6], 0.25)
 
     @pytest.mark.slow  # 3 sec
     def test_integration_large_dataset_mixture(self, train_pipeline_config, datasets_factory):
@@ -650,3 +780,184 @@ class TestDatasetMixtureOptionalKeyDropProbs:
         # Boundary values are permitted (0 disables dropout, 1 forces it).
         DatasetMixtureConfig(**{field: 0.0})
         DatasetMixtureConfig(**{field: 1.0})
+
+
+class TestRobotTypeControlModeOverridesAndRequirements:
+    """Dataset-level override + mixture-level non-empty requirement contracts.
+
+    Covers the pair introduced in PR #204:
+        - ``DatasetConfig.{robot_type,control_mode}`` write through to
+          ``dataset.meta.info`` after construction.
+        - ``DatasetMixtureConfig.require_non_empty_{robot_type,control_mode}``
+          flag empty values across the mixture, defaulting OFF (empty allowed).
+    """
+
+    def test_dataset_config_defaults_allow_empty(self):
+        # Defaults match the project contract: no override, empty allowed.
+        cfg = DatasetConfig(repo_id="x/y")
+        assert cfg.robot_type is None
+        assert cfg.control_mode is None
+
+    def test_dataset_config_accepts_overrides(self):
+        cfg = DatasetConfig(repo_id="x/y", robot_type="aloha", control_mode="joint")
+        assert cfg.robot_type == "aloha"
+        assert cfg.control_mode == "joint"
+
+    def test_dataset_config_accepts_explicit_empty_string(self):
+        # Empty string is an explicit "clear the loaded value" override —
+        # distinct from None, which means "do not override".
+        cfg = DatasetConfig(repo_id="x/y", robot_type="", control_mode="")
+        assert cfg.robot_type == ""
+        assert cfg.control_mode == ""
+
+    def test_mixture_config_require_flags_default_off(self):
+        cfg = DatasetMixtureConfig()
+        assert cfg.require_non_empty_robot_type is False
+        assert cfg.require_non_empty_control_mode is False
+
+    def test_apply_metadata_overrides_writes_through(self):
+        from opentau.datasets.factory import _apply_metadata_overrides
+
+        # Minimal stand-in for a BaseDataset: only `meta.info` is read.
+        dataset = SimpleNamespace(meta=SimpleNamespace(info={}), control_mode="unknown")
+        cfg = DatasetConfig(repo_id="x/y", robot_type="panda", control_mode="ee")
+        _apply_metadata_overrides(dataset, cfg)
+        assert dataset.meta.info["robot_type"] == "panda"
+        assert dataset.meta.info["control_mode"] == "ee"
+        # The cached LeRobotDataset attribute is refreshed in lock-step.
+        assert dataset.control_mode == "ee"
+
+    def test_apply_metadata_overrides_none_is_noop(self):
+        from opentau.datasets.factory import _apply_metadata_overrides
+
+        info = {"robot_type": "aloha", "control_mode": "joint"}
+        dataset = SimpleNamespace(meta=SimpleNamespace(info=info), control_mode="joint")
+        cfg = DatasetConfig(repo_id="x/y")  # no overrides
+        _apply_metadata_overrides(dataset, cfg)
+        assert dataset.meta.info["robot_type"] == "aloha"
+        assert dataset.meta.info["control_mode"] == "joint"
+        assert dataset.control_mode == "joint"
+
+    def test_apply_metadata_overrides_empty_string_is_explicit_clear(self):
+        from opentau.datasets.factory import _apply_metadata_overrides
+
+        info = {"robot_type": "aloha", "control_mode": "joint"}
+        dataset = SimpleNamespace(meta=SimpleNamespace(info=info), control_mode="joint")
+        cfg = DatasetConfig(repo_id="x/y", robot_type="", control_mode="")
+        _apply_metadata_overrides(dataset, cfg)
+        assert dataset.meta.info["robot_type"] == ""
+        assert dataset.meta.info["control_mode"] == ""
+
+    def test_apply_metadata_overrides_skips_control_mode_attr_when_absent(self):
+        """VQA datasets don't define the ``control_mode`` attribute. The helper
+        must still update ``meta.info`` without raising AttributeError.
+        """
+        from opentau.datasets.factory import _apply_metadata_overrides
+
+        # No `control_mode` attribute on the dataset object.
+        dataset = SimpleNamespace(meta=SimpleNamespace(info={}))
+        cfg = DatasetConfig(vqa="dummy", control_mode="ee")
+        _apply_metadata_overrides(dataset, cfg)
+        assert dataset.meta.info["control_mode"] == "ee"
+        assert not hasattr(dataset, "control_mode")
+
+    @staticmethod
+    def _mixture_cfg(**mixture_kwargs):
+        """Build a TrainPipelineConfig stand-in that exposes only what
+        ``_validate_metadata_requirements`` reads.
+        """
+        ds_cfgs = mixture_kwargs.pop("datasets", [])
+        return SimpleNamespace(
+            dataset_mixture=SimpleNamespace(
+                datasets=ds_cfgs,
+                require_non_empty_robot_type=mixture_kwargs.get("require_non_empty_robot_type", False),
+                require_non_empty_control_mode=mixture_kwargs.get("require_non_empty_control_mode", False),
+            )
+        )
+
+    @staticmethod
+    def _stub_dataset(info: dict):
+        return SimpleNamespace(meta=SimpleNamespace(info=info))
+
+    def test_validate_metadata_requirements_noop_when_flags_off(self):
+        from opentau.datasets.factory import _validate_metadata_requirements
+
+        cfg = self._mixture_cfg(datasets=[DatasetConfig(repo_id="x/y")])
+        # Both flags off — empty values are tolerated.
+        _validate_metadata_requirements(cfg, [self._stub_dataset({})], label="train")
+
+    def test_validate_metadata_requirements_passes_when_values_present(self):
+        from opentau.datasets.factory import _validate_metadata_requirements
+
+        cfg = self._mixture_cfg(
+            datasets=[DatasetConfig(repo_id="x/y")],
+            require_non_empty_robot_type=True,
+            require_non_empty_control_mode=True,
+        )
+        ds = self._stub_dataset({"robot_type": "panda", "control_mode": "joint"})
+        _validate_metadata_requirements(cfg, [ds], label="train")
+
+    def test_validate_metadata_requirements_raises_for_empty_robot_type(self):
+        from opentau.datasets.factory import _validate_metadata_requirements
+
+        cfg = self._mixture_cfg(
+            datasets=[DatasetConfig(repo_id="x/y")],
+            require_non_empty_robot_type=True,
+        )
+        ds = self._stub_dataset({"robot_type": "", "control_mode": "ee"})
+        with pytest.raises(ValueError, match="robot_type is empty"):
+            _validate_metadata_requirements(cfg, [ds], label="train")
+
+    def test_validate_metadata_requirements_raises_for_none_robot_type(self):
+        from opentau.datasets.factory import _validate_metadata_requirements
+
+        cfg = self._mixture_cfg(
+            datasets=[DatasetConfig(repo_id="x/y")],
+            require_non_empty_robot_type=True,
+        )
+        # Legacy datasets store robot_type=None; the validator treats None as empty.
+        ds = self._stub_dataset({"robot_type": None})
+        with pytest.raises(ValueError, match="robot_type is empty"):
+            _validate_metadata_requirements(cfg, [ds], label="train")
+
+    def test_validate_metadata_requirements_raises_for_missing_control_mode(self):
+        from opentau.datasets.factory import _validate_metadata_requirements
+
+        cfg = self._mixture_cfg(
+            datasets=[DatasetConfig(repo_id="x/y")],
+            require_non_empty_control_mode=True,
+        )
+        ds = self._stub_dataset({"robot_type": "panda"})  # no control_mode key
+        with pytest.raises(ValueError, match="control_mode is empty"):
+            _validate_metadata_requirements(cfg, [ds], label="train")
+
+    def test_validate_metadata_requirements_reports_label_and_repo_id(self):
+        from opentau.datasets.factory import _validate_metadata_requirements
+
+        cfg = self._mixture_cfg(
+            datasets=[DatasetConfig(repo_id="acme/dataset")],
+            require_non_empty_robot_type=True,
+        )
+        ds = self._stub_dataset({})
+        with pytest.raises(ValueError) as excinfo:
+            _validate_metadata_requirements(cfg, [ds], label="val")
+        msg = str(excinfo.value)
+        assert "val" in msg
+        assert "acme/dataset" in msg
+
+    def test_validate_metadata_requirements_aggregates_multiple_failures(self):
+        from opentau.datasets.factory import _validate_metadata_requirements
+
+        cfg = self._mixture_cfg(
+            datasets=[DatasetConfig(repo_id="a/x"), DatasetConfig(repo_id="b/y")],
+            require_non_empty_robot_type=True,
+            require_non_empty_control_mode=True,
+        )
+        datasets = [self._stub_dataset({}), self._stub_dataset({"robot_type": "panda"})]
+        with pytest.raises(ValueError) as excinfo:
+            _validate_metadata_requirements(cfg, datasets, label="train")
+        msg = str(excinfo.value)
+        assert "a/x: robot_type is empty" in msg
+        assert "a/x: control_mode is empty" in msg
+        assert "b/y: control_mode is empty" in msg
+        assert "b/y: robot_type is empty" not in msg  # b/y has a robot_type

@@ -26,7 +26,7 @@ The factory supports two types of datasets:
     1. LeRobot datasets: Standard robot learning datasets loaded from HuggingFace
        repositories with configurable delta timestamps for temporal alignment.
     2. VQA datasets: Vision-language vqa datasets (CLEVR, COCO-QA,
-       PIXMO, VSR, etc.) for multimodal learning tasks.
+       VSR, etc.) for multimodal learning tasks.
 
 Key Features:
     - Delta timestamp resolution: Automatically configures temporal offsets
@@ -71,7 +71,6 @@ import torch
 import opentau.datasets.vqa.clevr  # noqa: F401
 import opentau.datasets.vqa.cocoqa  # noqa: F401
 import opentau.datasets.vqa.dummy  # noqa: F401
-import opentau.datasets.vqa.pixmo  # noqa: F401
 import opentau.datasets.vqa.vsr  # noqa: F401
 from opentau import available_vqa_datasets
 from opentau.configs.default import DatasetConfig
@@ -81,8 +80,9 @@ from opentau.datasets.lerobot_dataset import (
     BaseDataset,
     LeRobotDataset,
     LeRobotDatasetMetadata,
+    suppress_control_mode_warning,
 )
-from opentau.datasets.standard_data_format_mapping import DATA_FEATURES_NAME_MAPPING
+from opentau.datasets.standard_data_format_mapping import DATA_FEATURES_NAME_MAPPING, feature_mapping_key
 from opentau.datasets.transforms import ImageTransforms
 from opentau.datasets.utils import DeltaTimestampInfo
 
@@ -92,6 +92,24 @@ IMAGENET_STATS = {
     "mean": [[[0.485]], [[0.456]], [[0.406]]],  # (c,1,1)
     "std": [[[0.229]], [[0.224]], [[0.225]]],  # (c,1,1)
 }
+
+
+def _apply_metadata_overrides(dataset: BaseDataset, dataset_cfg: DatasetConfig) -> None:
+    """Apply ``robot_type`` / ``control_mode`` overrides from a DatasetConfig.
+
+    The overrides are written through to ``dataset.meta.info`` so downstream
+    consumers (``meta.control_mode``, ``_emit_optional_keys``) observe the
+    overridden value. ``None`` means "do not override"; any string value
+    (including ``""``) is applied.
+    """
+    if dataset_cfg.robot_type is not None:
+        dataset.meta.info["robot_type"] = dataset_cfg.robot_type
+    if dataset_cfg.control_mode is not None:
+        dataset.meta.info["control_mode"] = dataset_cfg.control_mode
+        # `LeRobotDataset.__init__` caches `self.control_mode = self.meta.control_mode`
+        # before this override fires, so refresh the attribute when present.
+        if hasattr(dataset, "control_mode"):
+            dataset.control_mode = dataset_cfg.control_mode
 
 
 def resolve_delta_timestamps(
@@ -113,10 +131,30 @@ def resolve_delta_timestamps(
     """
     delta_timestamps: dict[str, list[float]] = {}
     action_freq = cfg.dataset_mixture.action_freq
+    # Mixed-frequency training: `action_freq=None` opts out of resampling.
+    # Substituting `ds_meta.fps` makes every delta-timestamp land exactly on
+    # this dataset's native frame boundaries, so nearest-neighbor sampling is
+    # a no-op and consecutive frames are returned unchanged.
+    if action_freq is None:
+        action_freq = ds_meta.fps
 
     if dataset_cfg.repo_id is None:
         raise ValueError("dataset_cfg.repo_id must not be None when resolving delta timestamps.")
-    name_map = DATA_FEATURES_NAME_MAPPING[dataset_cfg.repo_id]
+    if dataset_cfg.data_features_name_mapping is not None:
+        # This entry's own mapping — the registry may hold another entry's
+        # mapping when two entries share a repo_id and control_mode (see
+        # BaseDataset._get_name_map for the fetch-time counterpart).
+        name_map = dataset_cfg.data_features_name_mapping
+    else:
+        # Runs before `_apply_metadata_overrides`, so prefer the config's control_mode
+        # override, falling back to the on-disk value, to resolve dual-split columns.
+        control_mode = (
+            dataset_cfg.control_mode if dataset_cfg.control_mode is not None else ds_meta.control_mode
+        )
+        mkey = feature_mapping_key(dataset_cfg.repo_id, control_mode)
+        name_map = DATA_FEATURES_NAME_MAPPING[
+            mkey if mkey in DATA_FEATURES_NAME_MAPPING else dataset_cfg.repo_id
+        ]
     reverse_name_map = {v: k for k, v in name_map.items()}
     for key in ds_meta.features:
         if key not in reverse_name_map:
@@ -132,13 +170,40 @@ def resolve_delta_timestamps(
         elif "camera" in standard_key or standard_key == "state":
             n_obs = cfg.dataset_mixture.n_obs_history
             if n_obs is not None:
-                interval = cfg.dataset_mixture.history_interval
+                interval = getattr(cfg.policy, "history_interval", 1)
                 delta_timestamps[key] = [-(n_obs - 1 - i) * interval / action_freq for i in range(n_obs)]
             else:
                 delta_timestamps[key] = [0.0]
 
     dt_mean = {k: np.array(v) for k, v in delta_timestamps.items()}
     return dt_mean, {}, {}, {}
+
+
+def _subset_meta(meta: LeRobotDatasetMetadata) -> LeRobotDatasetMetadata:
+    """Per-subset metadata copy that shares read-only per-episode structures.
+
+    Returns a shallow copy of ``meta`` that shares ``episodes`` /
+    ``episodes_stats`` (and every other attribute) by reference, deep-copying
+    only the small aggregated ``stats`` dict so the train/val halves can hold
+    independent normalization stats without cross-contamination.
+
+    ``random_split`` divides a dataset by frame index, so the per-episode
+    ``episodes`` / ``episodes_stats`` are identical across the two subsets and
+    are read-only on the training path (only the dataset-*creation*
+    ``save_episode`` / stats-conversion paths write them). A blanket
+    ``deepcopy(meta)`` cloned them per subset: for a large per-episode-stats
+    dataset listed under many mixture configs that is tens of GB of needless
+    copies per rank, and — worse — copy-on-write surface that blows up host RAM
+    once forked across dataloader workers (every worker touches the clones).
+    Sharing them by reference removes both costs. Mirrors the share-by-reference
+    contract of :meth:`BaseDataset.shallow_copy_with_dropout`.
+
+    Args:
+        meta: The source dataset metadata to copy for a train/val subset.
+    """
+    subset_meta = copy.copy(meta)
+    subset_meta.stats = copy.deepcopy(meta.stats)
+    return subset_meta
 
 
 def make_dataset(
@@ -150,7 +215,9 @@ def make_dataset(
 
     A train and validation dataset are returned if `train_cfg.val_freq` is greater than 0.
     The validation dataset is a subset of the train dataset, and is used for evaluation during training.
-    The validation dataset is created by splitting the train dataset into train and validation sets based on `cfg.val_split_ratio`.
+    The validation dataset is created by splitting the train dataset into train and validation sets based on the
+    effective split ratio: the per-dataset `cfg.val_split_ratio` when set, otherwise the mixture-wide
+    `train_cfg.dataset_mixture.val_split_ratio` (the per-dataset value `None` inherits the mixture default).
 
     Args:
         cfg (DatasetConfig): A DatasetConfig used to create a LeRobotDataset.
@@ -181,15 +248,33 @@ def make_dataset(
     elif isinstance(cfg.repo_id, str): # LeRobot 机器人数据（cfg.repo_id 是字符串）
         ds_meta = LeRobotDatasetMetadata(cfg.repo_id, root=cfg.root, revision=cfg.revision)
         dt_mean, dt_std, dt_lower, dt_upper = resolve_delta_timestamps(train_cfg, cfg, ds_meta)
+        # Suppress the "missing control_mode" warning when the user is
+        # providing an explicit override — they already know it's missing.
+        # Ordering invariant: this MUST run before `LeRobotDataset(...)` below;
+        # once `__init__` emits the warning the suppression is a no-op.
+        if cfg.control_mode is not None:
+            suppress_control_mode_warning(cfg.repo_id)
+        # Per-dataset values win over the mixture-wide default; `None` means
+        # "inherit". See `DatasetConfig` / `DatasetMixtureConfig` docstrings.
+        effective_tolerance = (
+            cfg.tolerance_s if cfg.tolerance_s is not None else train_cfg.dataset_mixture.tolerance_s
+        )
+        effective_skip = (
+            cfg.skip_timestamp_check
+            if cfg.skip_timestamp_check is not None
+            else train_cfg.dataset_mixture.skip_timestamp_check
+        )
         dataset = LeRobotDataset(
             train_cfg,
             cfg.repo_id,
             root=cfg.root,
             episodes=cfg.episodes,
+            excluded_episodes=cfg.excluded_episodes,
             delta_timestamps=dt_mean,
             delta_timestamps_std=dt_std,
             delta_timestamps_lower=dt_lower,
             delta_timestamps_upper=dt_upper,
+            tolerance_s=effective_tolerance,
             image_transforms=image_transforms,
             revision=cfg.revision,
             video_backend=cfg.video_backend,
@@ -197,9 +282,14 @@ def make_dataset(
             vector_resample_strategy=train_cfg.dataset_mixture.vector_resample_strategy,
             sample_start_mask_key=cfg.sample_start_mask_key,
             return_advantage_input=return_advantage_input,
+            skip_timestamp_check=effective_skip,
+            prompt_substitutions=cfg.prompt_substitutions,
+            data_features_name_mapping=cfg.data_features_name_mapping,
         )
     else:
         raise ValueError("Exactly one of `cfg.vqa` and `cfg.repo_id` should be provided.")
+
+    _apply_metadata_overrides(dataset, cfg)
 
     # TODO vqa datasets implement stats in original feature names, but camera_keys are standardized names
     if (
@@ -217,20 +307,36 @@ def make_dataset(
                 dataset.meta.stats[key][stats_type] = np.array(stats, dtype=np.float32)
 
     if train_cfg.val_freq > 0:
-        val_size = int(len(dataset) * cfg.val_split_ratio)
+        # Per-dataset value wins over the mixture-wide default; `None` means
+        # "inherit". Mirrors the `tolerance_s` / `skip_timestamp_check`
+        # resolution above. See `DatasetConfig` / `DatasetMixtureConfig` docs.
+        effective_val_split = (
+            cfg.val_split_ratio
+            if cfg.val_split_ratio is not None
+            else train_cfg.dataset_mixture.val_split_ratio
+        )
+        val_size = int(len(dataset) * effective_val_split)
         train_size = len(dataset) - val_size
         train_dataset, val_dataset = torch.utils.data.random_split(dataset, [train_size, val_size])
-        train_dataset.meta = copy.deepcopy(dataset.meta)  # type: ignore[assignment]
-        val_dataset.meta = copy.deepcopy(dataset.meta)  # type: ignore[assignment]
+        # Share the large, read-only per-episode metadata (`episodes`,
+        # `episodes_stats`) across the two halves; deep-copy only the small
+        # aggregated `stats`. A blanket `deepcopy(meta)` here is tens of GB of
+        # needless per-rank copies for a large per-episode-stats dataset and
+        # becomes copy-on-write surface that OOMs the host across dataloader
+        # workers. See `_subset_meta`.
+        train_dataset.meta = _subset_meta(dataset.meta)  # type: ignore[assignment]
+        val_dataset.meta = _subset_meta(dataset.meta)  # type: ignore[assignment]
 
         # Subset wraps the same underlying dataset by reference, so the
         # training and validation halves would share every instance attribute
-        # — including the optional-key dropout flag. Give the val subset its
-        # own shallow copy whose only divergent attribute is the dropout
-        # toggle. See ``BaseDataset.shallow_copy_with_dropout`` for the
-        # contract on what stays shared.
+        # — including the optional-key dropout and prompt-substitution flags.
+        # Give the val subset its own shallow copy whose only divergent
+        # attributes are those toggles. See
+        # ``BaseDataset.shallow_copy_with_dropout`` for the contract on what
+        # stays shared.
         val_dataset.dataset = dataset.shallow_copy_with_dropout(  # type: ignore[attr-defined]
             enable_dropout=train_cfg.dataset_mixture.val_enable_optional_key_dropout,
+            enable_prompt_substitution=train_cfg.dataset_mixture.val_enable_prompt_substitution,
         )
         return train_dataset, val_dataset  # type: ignore[return-value]
 
@@ -262,6 +368,44 @@ def _resolve_weights(
     return weights
 
 
+def _validate_metadata_requirements(cfg: TrainPipelineConfig, datasets: list, label: str) -> None:
+    """Raise if the mixture requires non-empty robot_type / control_mode and
+    any dataset (after overrides) still has an empty value.
+    """
+    require_robot = cfg.dataset_mixture.require_non_empty_robot_type
+    require_control = cfg.dataset_mixture.require_non_empty_control_mode
+    if not (require_robot or require_control):
+        return
+
+    dataset_cfgs = cfg.dataset_mixture.datasets
+    # Invariant from `make_dataset_mixture`: each dataset_cfg appends exactly
+    # one entry to `datasets` (and at most one to `val_datasets`). Assert
+    # rather than silently skipping so a future refactor that breaks the
+    # invariant doesn't quietly bypass the require_non_empty_* checks.
+    assert len(dataset_cfgs) == len(datasets), (
+        f"dataset_cfgs ({len(dataset_cfgs)}) and {label} datasets ({len(datasets)}) "
+        "must be 1:1; cannot validate metadata requirements."
+    )
+
+    bad: list[str] = []
+    for dc, ds in zip(dataset_cfgs, datasets, strict=True):
+        info = ds.meta.info
+        identifier = dc.repo_id or dc.vqa or type(ds).__name__
+        if require_robot and not (info.get("robot_type") or ""):
+            bad.append(f"{identifier}: robot_type is empty")
+        if require_control and not (info.get("control_mode") or ""):
+            bad.append(f"{identifier}: control_mode is empty")
+
+    if bad:
+        raise ValueError(
+            "DatasetMixtureConfig requires non-empty metadata fields, but the "
+            f"following {label} datasets are missing values after overrides:\n  - "
+            + "\n  - ".join(bad)
+            + "\nSet `DatasetConfig.robot_type` / `DatasetConfig.control_mode` "
+            "on the offending dataset(s) to provide an override."
+        )
+
+
 def make_dataset_mixture(
     cfg: TrainPipelineConfig, return_advantage_input: bool = False
 ) -> Union[WeightedDatasetMixture, Tuple[WeightedDatasetMixture, WeightedDatasetMixture]]:
@@ -286,6 +430,10 @@ def make_dataset_mixture(
             val_datasets.append(res[1])
         else:
             datasets.append(res)
+
+    _validate_metadata_requirements(cfg, datasets, label="train")
+    if val_datasets:
+        _validate_metadata_requirements(cfg, val_datasets, label="val")
 
     train_weights = _resolve_weights(cfg.dataset_mixture.weights, datasets, label="train")
     train_mixture = WeightedDatasetMixture(cfg, datasets, train_weights, cfg.dataset_mixture.action_freq)

@@ -43,8 +43,11 @@ class PI05Config(PreTrainedConfig):
 
     Args:
         n_obs_steps: Number of observation steps to use. Defaults to 1.
-        chunk_size: Size of the action chunk. The upper bound for n_action_steps. Defaults to 50.
-        n_action_steps: Number of action steps to predict. Defaults to 50.
+        chunk_size: Trained action-chunk length, i.e. the prediction horizon the model
+            always decodes at inference. Upper bound for n_action_steps. Defaults to 50.
+        n_action_steps: Inference execution horizon -- how many actions from each
+            predicted chunk are executed before the policy re-queries with fresh
+            observations. Must be <= chunk_size. Defaults to 50.
         normalization_mapping: Mapping of feature names to normalization modes.
             Defaults to identity for visual features and mean-std for state and action.
         max_state_dim: Maximum dimension for state vectors. Shorter vectors are padded. Defaults to 32.
@@ -64,7 +67,7 @@ class PI05Config(PreTrainedConfig):
         embedding_alignment_weight: Internal weight for the optional prefix embedding alignment loss.
             Defaults to 0.0, which disables the loss.
         embedding_alignment_source_key: Batch key used to distinguish domains for alignment.
-            Defaults to "dataset_index".
+            Defaults to "dataset_repo_id", which remains unique when datasets share a normalization head.
         embedding_alignment_same_response_only: Align only samples with the same response text. Defaults to True.
         action_representation: Whether actions are kept absolute or converted to chunk-relative deltas.
             In ``delta`` mode, selected action dimensions subtract the current state before normalization.
@@ -139,11 +142,17 @@ class PI05Config(PreTrainedConfig):
     zero_state_inputs: bool = False
     include_discrete_actions_in_prefix: bool = True
     embedding_alignment_weight: float = 0.0
-    embedding_alignment_source_key: str = "dataset_index"
+    embedding_alignment_source_key: str = "dataset_repo_id"
     embedding_alignment_same_response_only: bool = True
     action_representation: Literal["absolute", "delta", "ee_delta"] = "absolute"
     action_delta_mask: list[bool] | None = None
     action_delta_pose_slices: list[list[int]] | None = None
+
+    # HF repo id or local path for the FAST action tokenizer
+    # (``AutoProcessor.from_pretrained(..., trust_remote_code=True)``).
+    # Override to use a tokenizer specialized to your mixture (see
+    # ``opentau.scripts.fit_fast_tokenizer``).
+    discrete_action_tokenizer_path: str = "physical-intelligence/fast"
 
     # Projector
     proj_width: int = 1024
@@ -158,15 +167,34 @@ class PI05Config(PreTrainedConfig):
     # maximum number of frozen actions
     max_delay: int = 0
 
+    # Modality-specific learnable embedding.
+    # When True, a learnable embedding selected by input modality (vision,
+    # language, state, response, discrete action, action expert) is *added* on
+    # top of every token embedding before the transformer. This is an additive
+    # positional signal that tells the model which modality each token came
+    # from, layered over the existing RoPE positions (it does not replace them).
+    # The table is zero-initialized so enabling it on an existing checkpoint is
+    # a no-op at step 0 and the signal is learned from there. Defaults to False
+    # (original behavior, what existing checkpoints expect).
+    use_modality_embedding: bool = False
+
     # Attention utils
     attention_implementation: str = "eager"
 
     # Finetuning settings
     freeze_vision_encoder: bool = True
     train_expert_only: bool = False
+
+    # Knowledge insulation (π0.5): when True (default), the prefix/VLM KV cache
+    # is detached before the action expert reads it, so the flow-matching action
+    # loss does NOT backpropagate into the VLM backbone. Set False to let the
+    # action gradient flow into the VLM (end-to-end action training). Default
+    # True preserves existing behavior and is what current checkpoints expect.
+    knowledge_insulation: bool = True
+
     # Wrap each transformer-layer forward in torch.utils.checkpoint to trade
-    # ~25-33% same-batch compute for ~30-40 GB of activation memory per rank,
-    # typically netting +10-25% throughput once the freed memory is spent on
+    # ~25-33%% same-batch compute for ~30-40 GB of activation memory per rank,
+    # typically netting +10-25%% throughput once the freed memory is spent on
     # a larger per-rank batch. Only supported with distributed_type=MULTI_GPU
     # (DDP), NO (single process), or DeepSpeed ZeRO-1/2 — src/opentau/scripts/
     # train.py raises if the accelerator's distributed_type is anything else
@@ -174,6 +202,13 @@ class PI05Config(PreTrainedConfig):
     # the backend-specific activation-checkpointing hooks those strategies
     # require. Defaults to False (no ckpt, lowest risk).
     gradient_checkpointing: bool = False
+
+    # torch.compile defaults ON for pi05: PI05Policy is wired for it
+    # (forward dispatches self.model via __call__, supports_torch_compile=True)
+    # and it gives a measured ~1.3-1.5x faster forward with 0 recompiles under
+    # DeepSpeed ZeRO-1/2 / DDP. Set False to train in eager (train.py also
+    # auto-falls back to eager under FSDP / ZeRO-3, which compile can't support).
+    use_torch_compile: bool = True
 
     # Training presets
     optimizer_lr: float = 2.5e-5
@@ -221,22 +256,36 @@ class PI05Config(PreTrainedConfig):
                     )
 
         if self.fast_action_ce_weight < 0:
-            raise ValueError(
-                f"fast_action_ce_weight must be non-negative, got {self.fast_action_ce_weight}"
-            )
+            raise ValueError(f"fast_action_ce_weight must be non-negative, got {self.fast_action_ce_weight}")
         if self.embedding_alignment_weight < 0:
             raise ValueError(
-                "embedding_alignment_weight must be non-negative, "
-                f"got {self.embedding_alignment_weight}"
+                f"embedding_alignment_weight must be non-negative, got {self.embedding_alignment_weight}"
             )
         if not self.include_discrete_actions_in_prefix and self.fast_action_ce_weight != 0.0:
             raise ValueError(
                 "fast_action_ce_weight must be 0.0 when include_discrete_actions_in_prefix is False"
             )
 
+        if self.attention_implementation == "flash_cuda":
+            raise ValueError(
+                "attention_implementation='flash_cuda' is only supported by pi07_paligemma, "
+                "which builds the per-token block-ids the kernel requires. This policy does "
+                "not build them, so the kernel would hard-error at the first forward. "
+                "Use 'eager' or 'sdpa' instead."
+            )
+
         if self.max_delay > self.chunk_size:
             raise ValueError(
                 f"The max delay must be less than or equal to the chunk size. Got {self.max_delay} for `max_delay` and {self.chunk_size} for `chunk_size`."
+            )
+
+        if self.n_action_steps < self.chunk_size and self.max_delay != 0:
+            raise ValueError(
+                "A shortened execution horizon (n_action_steps < chunk_size) is not yet "
+                "supported together with real-time inference delay (max_delay > 0); they "
+                "would entangle the action-queue prefix logic. Got "
+                f"n_action_steps={self.n_action_steps}, chunk_size={self.chunk_size}, "
+                f"max_delay={self.max_delay}."
             )
 
     def validate_features(self) -> None:

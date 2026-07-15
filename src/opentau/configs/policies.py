@@ -33,7 +33,9 @@ import draccus
 from huggingface_hub import hf_hub_download
 from huggingface_hub.constants import CONFIG_NAME
 from huggingface_hub.errors import HfHubHTTPError
+from transformers import PretrainedConfig as _HFPretrainedConfig
 
+from opentau.configs.refs import resolve_refs
 from opentau.configs.types import FeatureType, NormalizationMode, PolicyFeature
 from opentau.optim.optimizers import OptimizerConfig
 from opentau.optim.schedulers import LRSchedulerConfig
@@ -41,6 +43,43 @@ from opentau.utils.hub import HubMixin
 
 # Generic variable that is either PreTrainedConfig or a subclass thereof
 T = TypeVar("T", bound="PreTrainedConfig")
+
+
+# --- transformers.PretrainedConfig <-> draccus codec ---
+# pi07's policy configs declare dataclass fields of type
+# `Gemma3WithExpertConfig` (a `transformers.PretrainedConfig` subclass) so the
+# VLM topology travels with the policy config and is serialised in
+# `config.json` via `_save_pretrained`. draccus's choice-type encode/decode
+# path traverses dataclass fields and looks up an encoder by field type —
+# without a registered handler for `PretrainedConfig`, encoding raises
+# `Exception("No parser for object ...")` because `PretrainedConfig` is not
+# itself a dataclass. Registered with `include_subclasses=True` so any
+# subclass dispatches here automatically; the decoder receives the declared
+# subclass as its first argument, which is what lets `cls.from_dict`
+# reconstruct the right concrete type. Lives in this module (rather than
+# `configs/default.py` next to the np.ndarray codec) so it's loaded as a
+# side-effect of any policy-config import path that hits `_save_pretrained`,
+# including standalone scripts that don't go through `configs/default.py`.
+def _decode_hf_pretrained_config(cls, raw_value, path=()):
+    """Decode a dict back into the declared ``PretrainedConfig`` subclass.
+
+    Args:
+        cls: The declared subclass of ``transformers.PretrainedConfig`` (e.g.
+            ``Gemma3WithExpertConfig``). Provided by draccus because this
+            decoder was registered with ``include_subclasses=True``.
+        raw_value: The serialised dict produced by the matching encoder
+            (``obj.to_dict()``).
+        path: Ignored; kept for compatibility with draccus's decoder
+            signature.
+
+    Returns:
+        An instance of ``cls`` reconstructed from ``raw_value``.
+    """
+    return cls.from_dict(raw_value)
+
+
+draccus.encode.register(_HFPretrainedConfig, lambda obj: obj.to_dict(), include_subclasses=True)
+draccus.decode.register(_HFPretrainedConfig, _decode_hf_pretrained_config, include_subclasses=True)
 
 _DEPRECATED_LATENCY_FIELDS = (
     "cloud_vlm_latency_mean",
@@ -94,24 +133,62 @@ def strip_deprecated_fields_from_json(path: Path) -> None:
             json.dump(data, f, indent=4)
 
 
+def load_resolved_config_dict(source_path: str | Path) -> dict:
+    """Resolve ``$ref`` includes in a config JSON and return the resulting dict.
+
+    Centralizes both the ref resolution and the top-level shape check so that
+    every loader in this module fails consistently on a non-object root, and
+    so that a single ``from_pretrained`` call can resolve once and pass the
+    dict to all downstream helpers (warnings, stripping) instead of re-walking
+    the ref tree from disk for each.
+    """
+    data = resolve_refs(source_path)
+    if not isinstance(data, dict):
+        raise TypeError(
+            f"Top-level config at {source_path} must be a JSON object after "
+            f"$ref resolution, got {type(data).__name__}"
+        )
+    return data
+
+
+def write_stripped_config_to_tempfile(data: dict) -> Path:
+    """Strip deprecated/removed fields from ``data`` and write to a temp file.
+
+    ``data`` is treated as read-only (a defensive copy is made before
+    stripping). Caller owns the returned path and must unlink it.
+    """
+    # `_strip_keys` only ever deletes from the top-level dict and the "policy"
+    # sub-dict, so a two-level shallow copy is enough to keep the caller's
+    # dict untouched without paying for a deep copy of (potentially large)
+    # nested configs.
+    data = dict(data)
+    if isinstance(data.get("policy"), dict):
+        data["policy"] = dict(data["policy"])
+    _strip_keys(data, _STRIPPED_FIELDS)
+
+    fd, tmp_path = tempfile.mkstemp(prefix="opentau_config_", suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=4)
+    except BaseException:
+        Path(tmp_path).unlink(missing_ok=True)
+        raise
+    return Path(tmp_path)
+
+
 def load_stripped_config_to_tempfile(source_path: str | Path) -> Path:
-    """Read a config JSON, strip deprecated/removed fields in memory, write to
-    a fresh temp file, and return its path. Does not mutate ``source_path``.
+    """Read a config JSON, resolve ``$ref`` includes, strip deprecated/removed
+    fields in memory, write to a fresh temp file, and return its path. Does
+    not mutate ``source_path``.
 
     Use this on incoming config files (HF Hub downloads, user-supplied paths)
     before handing them to ``draccus.parse``: HF cache paths are symlinks into
     a content-addressed blob store, so an in-place rewrite would corrupt the
     cache; user-supplied paths shouldn't be mutated as a side effect of load.
+
+    See :mod:`opentau.configs.refs` for ``$ref`` semantics.
     """
-    with open(source_path) as f:
-        data = json.load(f)
-
-    _strip_keys(data, _STRIPPED_FIELDS)
-
-    fd, tmp_path = tempfile.mkstemp(prefix="opentau_config_", suffix=".json")
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f, indent=4)
-    return Path(tmp_path)
+    return write_stripped_config_to_tempfile(load_resolved_config_dict(source_path))
 
 
 def _find_present_keys(data: dict, keys: tuple[str, ...]) -> list[str]:
@@ -125,16 +202,11 @@ def _find_present_keys(data: dict, keys: tuple[str, ...]) -> list[str]:
     return found
 
 
-def warn_deprecated_latency_fields(config_path: str | Path) -> None:
-    """Emit a deprecation warning if a config JSON file contains latency fields.
-
-    Checks both top-level fields and fields nested under a ``"policy"`` key.
-    Should be called before loading a config so users are aware the fields
-    will be ignored.
-    """
-    with open(config_path) as f:
-        data = json.load(f)
-
+def warn_deprecated_latency_fields_from_dict(data: dict, config_path: str | Path) -> None:
+    """Like :func:`warn_deprecated_latency_fields` but operating on an
+    already-resolved config dict, so callers that already loaded the dict
+    don't pay for a second ``$ref`` walk. ``config_path`` is used only for
+    the warning message."""
     found = _find_present_keys(data, _DEPRECATED_LATENCY_FIELDS)
     if found:
         warnings.warn(
@@ -142,8 +214,33 @@ def warn_deprecated_latency_fields(config_path: str | Path) -> None:
             f"used and will be ignored: {', '.join(found)}. "
             "Consider re-saving the config to remove them.",
             DeprecationWarning,
-            stacklevel=3,
+            stacklevel=4,
         )
+
+
+def warn_removed_policy_fields_from_dict(data: dict, config_path: str | Path) -> None:
+    """Like :func:`warn_removed_policy_fields` but operating on an
+    already-resolved config dict. ``config_path`` is used only for the
+    warning message."""
+    found = _find_present_keys(data, _REMOVED_POLICY_FIELDS)
+    if found:
+        warnings.warn(
+            f"Config '{config_path}' contains fields that have been removed and will be "
+            f"ignored: {', '.join(found)}. Re-save the config to drop them.",
+            DeprecationWarning,
+            stacklevel=4,
+        )
+
+
+def warn_deprecated_latency_fields(config_path: str | Path) -> None:
+    """Emit a deprecation warning if a config JSON file contains latency fields.
+
+    Checks both top-level fields and fields nested under a ``"policy"`` key.
+    Should be called before loading a config so users are aware the fields
+    will be ignored. Resolves ``$ref`` includes so fields hidden behind a
+    reference are still detected.
+    """
+    warn_deprecated_latency_fields_from_dict(load_resolved_config_dict(config_path), config_path)
 
 
 def warn_removed_policy_fields(config_path: str | Path) -> None:
@@ -152,19 +249,10 @@ def warn_removed_policy_fields(config_path: str | Path) -> None:
     Removed fields (e.g. ``init_strategy``) are stripped at load time so old
     saved configs continue to parse, but the user's explicit choice is dropped
     on the floor — surface that with a warning so they know to re-save and
-    update any downstream tooling that still emits the old key.
+    update any downstream tooling that still emits the old key. Resolves
+    ``$ref`` includes so fields hidden behind a reference are still detected.
     """
-    with open(config_path) as f:
-        data = json.load(f)
-
-    found = _find_present_keys(data, _REMOVED_POLICY_FIELDS)
-    if found:
-        warnings.warn(
-            f"Config '{config_path}' contains fields that have been removed and will be "
-            f"ignored: {', '.join(found)}. Re-save the config to drop them.",
-            DeprecationWarning,
-            stacklevel=3,
-        )
+    warn_removed_policy_fields_from_dict(load_resolved_config_dict(config_path), config_path)
 
 
 @dataclass
@@ -181,6 +269,31 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
             normalization mode to apply.
         output_normalization_modes: Similar dictionary as `input_normalization_modes`, but to unnormalize to
             the original scale.
+        skip_normalization_weights: When loading via :py:meth:`~opentau.policies.pretrained.PreTrainedPolicy.from_pretrained`,
+            drop the saved ``normalize_*`` / ``unnormalize_*`` buffer tensors from the state dict
+            before ``load_state_dict``. The buffers freshly initialised from ``dataset_stats``
+            then survive — use this when finetuning a checkpoint whose saved normalization stats
+            were aggregated over a different dataset mixture than the finetuning data. The
+            buffers are registered as ``nn.Parameter(requires_grad=False)``, so training alone
+            cannot recover from inheriting the wrong stats. **Requires ``dataset_stats`` to be
+            supplied to ``__init__``** (e.g. via :py:func:`opentau.policies.factory.make_policy`);
+            otherwise the buffers stay at the ``inf`` sentinel from
+            :py:func:`opentau.policies.normalize.create_stats_buffers` and the next forward
+            crashes. **One-shot (in-memory only):** after the strip helper runs (whether keys
+            were dropped or the "had no effect" warning fired), the flag is reset to ``False``
+            on the *in-memory* model's config — a user who opted in once should not have to
+            remember to flip it back before resume. Persistence requires
+            ``save_pretrained``: an in-process resume that goes
+            ``train.py`` → ``save_checkpoint`` → ``cfg.save_pretrained(...)`` writes ``False``
+            to the new checkpoint's ``config.json``, so the next ``from_pretrained`` reads
+            ``False`` and skips the strip. But re-running ``from_pretrained`` on the *original*
+            source checkpoint (e.g. an interactive notebook session that hasn't yet saved) will
+            re-read ``True`` from the source ``config.json`` and re-strip. The
+            model was trained against the saved stats, so switching the normalization mid-training
+            only makes sense when followed by further training, not when loading purely for
+            inference. Honored by every policy whose ``from_pretrained`` (or ``_load_as_safetensor``)
+            calls :py:meth:`~opentau.policies.pretrained.PreTrainedPolicy._strip_normalization_buffers_from_state_dict`.
+            Defaults to ``False`` (no behaviour change).
     """
 
     n_obs_steps: int = 1
@@ -193,7 +306,52 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
     # `use_amp` determines whether to use Automatic Mixed Precision (AMP) for training and evaluation. With AMP,
     # automatic gradient scaling is used.
     use_amp: bool = False
+
+    # When True, training `torch.compile`s the policy's heavy compute submodule
+    # (the flow-matching `self.model` for pi05 / pi07) *in place* via
+    # `torch.nn.Module.compile`, leaving the host-side preprocessing in the
+    # policy wrapper's own forward uncompiled. The compile is applied in
+    # `PreTrainedPolicy.maybe_compile_for_training`, called from train.py after
+    # the bf16 cast and before `accelerator.prepare`. Compatible with DDP /
+    # single-process / DeepSpeed ZeRO-1/2; train.py rejects ZeRO-3 and FSDP
+    # (both re-shard parameters during forward, which invalidates the traced
+    # graphs). Defaults to False (no behaviour change; the default eager path
+    # is byte-for-byte unchanged).
+    use_torch_compile: bool = False
+    # `torch.compile` mode forwarded to `torch.nn.Module.compile(mode=...)` when
+    # `use_torch_compile` is True. One of "default", "reduce-overhead",
+    # "max-autotune", "max-autotune-no-cudagraphs". Stick with "default" under
+    # DeepSpeed — the cudagraph-based modes ("reduce-overhead", "max-autotune")
+    # conflict with DeepSpeed's activation/parameter memory reuse.
+    torch_compile_mode: str = "default"
+
     pretrained_path: str | None = None
+    skip_normalization_weights: bool = False
+
+    # When False, `_save_pretrained` strips normalize_*.buffer_* / unnormalize_*.buffer_*
+    # keys from the state_dict before writing model.safetensors. Reloading then requires
+    # the caller to pass `ds_meta=` (or `stats=`) to `make_policy` so the buffers can be
+    # repopulated; otherwise the inf-init assertion fires at first forward.
+    save_normalization_stats: bool = True
+
+    # Ordered list of norm-head identifiers this policy was trained on — one
+    # per row of the stacked Normalize/Unnormalize buffers. With
+    # `dataset_to_norm_index` set (new checkpoints), each entry is a norm key
+    # ("<robot_type>::<control_mode>" or a fallback dataset name). Legacy
+    # checkpoints (`dataset_to_norm_index is None`) carry one entry per
+    # training dataset and the entries are dataset names; the per-dataset and
+    # per-norm-head axes are then the same. `None` only for policies
+    # constructed outside the standard `make_policy(ds_meta=...)` path (e.g.
+    # legacy single-stats fallbacks).
+    dataset_names: list[str] | None = None
+
+    # `{training_dataset_name: norm_head_row}` map persisted at training
+    # time. Lets inference resolve a `batch["dataset_repo_id"]` (a
+    # training-time dataset name) to the right row when datasets share a
+    # `(robot_type, control_mode)` head. `None` on legacy checkpoints; the
+    # policy then falls back to treating `dataset_names` as a 1:1
+    # per-dataset list (identity mapping) for inference-time lookup.
+    dataset_to_norm_index: dict[str, int] | None = None
 
     # Deprecated: latency fields are no longer used. Kept for backward-compatible
     # loading of old JSON configs. Must remain 0.0; non-zero values will raise.
@@ -343,8 +501,19 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
             save_directory: Directory path where the configuration will be saved.
         """
         config_path = save_directory / CONFIG_NAME
-        with open(config_path, "w") as f, draccus.config_type("json"):
-            draccus.dump(self, f, indent=4)
+        # Encode with `declared_type=PreTrainedConfig` so draccus inserts the
+        # `type` choice-type discriminator at the top of the dict. Without
+        # the declared type, `draccus.dump(self, ...)` infers it from the
+        # runtime class (`PI06Config`, etc.) — already concrete, so the
+        # discriminator is omitted — and the resulting `config.json` is
+        # unloadable by `from_pretrained`, which dispatches off the parent
+        # `PreTrainedConfig` and requires `type` to pick a subclass. Going
+        # through `encode` + `json.dump` is equivalent to draccus's own JSON
+        # dump path; the difference is the `declared_type` arg, which feeds
+        # draccus's `encode_choice` code path (see draccus.parsers.encoding).
+        data = draccus.encode(self, declared_type=PreTrainedConfig)
+        with open(config_path, "w") as f:
+            json.dump(data, f, indent=4)
         strip_deprecated_fields_from_json(config_path)
 
     @classmethod
@@ -426,12 +595,15 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
         if config_file is None:
             return draccus.parse(cls, config_file, args=cli_overrides)
 
-        warn_deprecated_latency_fields(config_file)
-        warn_removed_policy_fields(config_file)
+        # Resolve $refs once and reuse — the warn helpers and the strip step
+        # would otherwise each walk the full ref tree from disk.
+        config_data = load_resolved_config_dict(config_file)
+        warn_deprecated_latency_fields_from_dict(config_data, config_file)
+        warn_removed_policy_fields_from_dict(config_data, config_file)
         # Strip deprecated/removed keys via a temp file rather than mutating the
         # source — `config_file` may be an HF cache symlink to a content-addressed
         # blob, where a rewrite would silently corrupt the cache.
-        tmp_config = load_stripped_config_to_tempfile(config_file)
+        tmp_config = write_stripped_config_to_tempfile(config_data)
         try:
             return draccus.parse(cls, str(tmp_config), args=cli_overrides)
         finally:

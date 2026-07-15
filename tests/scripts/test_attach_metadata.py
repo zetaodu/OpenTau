@@ -29,6 +29,7 @@ from opentau.scripts.attach_metadata import (
     _update_episodes_jsonl,
     _update_info_json_features,
 )
+from tests.utils import retry_on_hf_flakiness
 
 # Fixtures
 
@@ -283,6 +284,8 @@ def _synthesize_annotations(episodes: dict[int, dict]) -> list[dict]:
 
 
 @pytest.mark.slow
+@pytest.mark.network
+@retry_on_hf_flakiness()
 def test_attach_metadata_end_to_end_droid_100(tmp_path, dataset_config, train_pipeline_config):
     """Real-network integration test against lerobot/droid_100@v2.1.
 
@@ -387,7 +390,9 @@ def test_attach_metadata_end_to_end_droid_100(tmp_path, dataset_config, train_pi
         assert f"subgoal{k}" in item
         assert item[f"subgoal{k}"].shape == (3, *ds.resolution)
     assert "subgoal_is_pad" in item
-    assert item["speed"].item() % 500 == 0
+    speed_val = item["speed"].item()
+    assert speed_val % 10 == 0
+    assert 0 <= speed_val <= 100
     assert 1 <= item["quality"].item() <= 5
     # The memory column in the annotated dataset follows f"memory{frame_index}";
     # since __getitem__ already pulls the row, check memory_raw → memory.

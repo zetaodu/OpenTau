@@ -18,10 +18,14 @@ import numpy as np
 import pytest
 import torch
 
+from opentau.policies.pi05.paligemma_with_expert import apply_rope
 from opentau.policies.pi05_mem.configuration_pi05 import PI05MemConfig
 from opentau.policies.pi05_mem.modeling_pi05 import (
+    PI05MemPolicy,
+    build_mrope_prefix_positions,
     create_sinusoidal_pos_embedding,
     make_att_2d_masks,
+    mrope_suffix_position_ids,
     pad_discrete_tokens,
     resize_with_pad,
 )
@@ -35,7 +39,7 @@ class TestPI05MemConfig:
         assert config.n_obs_steps == 8
         assert config.chunk_size == 50
         assert config.n_action_steps == 50
-        assert config.history_interval == 1  # auto-set when n_obs_steps > 1
+        assert config.history_interval == 1
         assert config.max_state_dim == 32
         assert config.max_action_dim == 32
         assert config.spacetime_layer_stride == 4
@@ -83,6 +87,16 @@ class TestPI05MemConfig:
     def test_action_delta_indices(self):
         config = PI05MemConfig(chunk_size=10, n_action_steps=10)
         assert config.action_delta_indices == list(range(10))
+
+    def test_rope_type_default_is_mrope_interleaved(self):
+        assert PI05MemConfig().rope_type == "mrope_interleaved"
+
+    def test_rope_type_accepts_rope(self):
+        assert PI05MemConfig(rope_type="rope").rope_type == "rope"
+
+    def test_rope_type_invalid_raises(self):
+        with pytest.raises(ValueError, match="rope_type"):
+            PI05MemConfig(rope_type="rope2d")
 
 
 class TestHelperFunctions:
@@ -330,247 +344,565 @@ class TestPrepareVideos:
             mock_policy.prepare_videos(batch)
 
 
-class TestTemporalSinusoidalPE:
-    """Unit tests for the standalone temporal-PE builder."""
-
-    def test_current_frame_row_is_zero(self):
-        from opentau.policies.pi05_mem.video_encoder import _build_temporal_sinusoidal_pe
-
-        pe = _build_temporal_sinusoidal_pe(num_frames=8, embed_dim=64)
-        assert pe.shape == (8, 64)
-        # Current frame lives at t = T-1; row must be all zeros for T=1
-        # invariance to hold.
-        assert torch.all(pe[-1] == 0)
-
-    def test_earlier_rows_are_nonzero(self):
-        from opentau.policies.pi05_mem.video_encoder import _build_temporal_sinusoidal_pe
-
-        pe = _build_temporal_sinusoidal_pe(num_frames=8, embed_dim=64)
-        # At least one earlier row should be non-zero (sinusoidal content).
-        assert torch.any(pe[0] != 0)
-
-    def test_single_frame_produces_zero_row(self):
-        from opentau.policies.pi05_mem.video_encoder import _build_temporal_sinusoidal_pe
-
-        pe = _build_temporal_sinusoidal_pe(num_frames=1, embed_dim=64)
-        assert pe.shape == (1, 64)
-        assert torch.all(pe == 0)
-
-    def test_odd_embed_dim_raises(self):
-        from opentau.policies.pi05_mem.video_encoder import _build_temporal_sinusoidal_pe
-
-        with pytest.raises(ValueError, match="divisible by 2"):
-            _build_temporal_sinusoidal_pe(num_frames=4, embed_dim=63)
-
-    def test_zero_num_frames_raises(self):
-        from opentau.policies.pi05_mem.video_encoder import _build_temporal_sinusoidal_pe
-
-        with pytest.raises(ValueError, match="num_frames"):
-            _build_temporal_sinusoidal_pe(num_frames=0, embed_dim=64)
+# Standalone tests for the SpaceTime SigLIP video encoder live in
+# tests/policies/test_pi07_video_encoder_cpu.py — that file is the canonical
+# location and parametrizes over both the Gemma 3 (pi07/low_level) and
+# PaliGemma (pi05_mem, pi07_paligemma) projector flavors.
 
 
-class TestSpaceTimeSiglipVideoEncoder:
-    """CPU-only smoke tests for SpaceTimeSiglipVideoEncoder.
+# State mask: current step (t = T-1) must always be marked real, even when
+# obs_history_is_pad sets it to True (e.g. dataset's history_state_drop_prob
+# augmentation flips the entire tensor to all-True). Without the override the
+# policy is conditioned on no state at all when that augmentation fires.
 
-    The encoder takes ``vision_tower`` + ``multi_modal_projector`` by
-    reference; the tests build small randomly-initialized SigLIP / projector
-    pairs directly from ``PaliGemmaConfig`` so no HF download is needed.
+
+def _make_embed_prefix_stub():
+    """Construct a partial PI05MemFlowMatching that exposes only the attrs
+    ``embed_prefix`` reads — no PaliGemma init, just enough for the layout
+    paths exercised by the state-mask tests.
+    """
+    import types
+
+    from opentau.policies.pi05_mem.modeling_pi05 import PI05MemFlowMatching
+
+    hidden = 4
+    n_video_tokens = 3
+    fm = PI05MemFlowMatching.__new__(PI05MemFlowMatching)
+
+    class _FakePaligemma:
+        def embed_language_tokens(self, tokens):
+            return torch.zeros((*tokens.shape, hidden), dtype=torch.float32)
+
+        def embed_discrete_actions(self, da):
+            return torch.zeros((*da.shape, hidden), dtype=torch.float32)
+
+    fm.paligemma_with_expert = _FakePaligemma()
+    fm.state_proj = lambda state: torch.zeros(state.shape[0], state.shape[1], hidden, dtype=torch.float32)
+    fm.embed_video = lambda video, obs_history_is_pad=None: torch.zeros(
+        video.shape[0], n_video_tokens, hidden, dtype=torch.float32
+    )
+    fm.config = types.SimpleNamespace(discrete_action_max_length=2, rope_type="rope")
+    return fm
+
+
+def _embed_prefix_default_inputs(*, batch_size: int = 2, prompt_len: int = 3, t_state: int = 1):
+    return {
+        "videos": [torch.zeros(batch_size, t_state, 3, 4, 4)],
+        "vid_masks": [torch.ones(batch_size, dtype=torch.bool)],
+        "lang_tokens": torch.zeros(batch_size, prompt_len, dtype=torch.long),
+        "lang_masks": torch.ones(batch_size, prompt_len, dtype=torch.bool),
+        "state": torch.zeros(batch_size, t_state, 7),
+    }
+
+
+def _state_slice_indices(prompt_len: int, n_video_tokens: int, t_state: int) -> slice:
+    """Layout: videos(n_video_tokens) + lang(prompt_len) + state(t_state)."""
+    state_lo = n_video_tokens + prompt_len
+    return slice(state_lo, state_lo + t_state)
+
+
+class TestStateMaskCurrentStepAlwaysReal:
+    """Pin the post-fix invariant: state_mask[:, -1] is True regardless of
+    obs_history_is_pad. (Bug B from the audit; ported from pi07 / PR #205.)
     """
 
+    def test_state_mask_current_step_real_when_all_history_padded(self):
+        """``obs_history_is_pad = ones(B, T)`` (the
+        ``history_state_drop_prob=1.0`` case) MUST still leave the current
+        state token (index T-1) marked real, otherwise attention to it is
+        masked out and the policy conditions on no state at all.
+        """
+        from opentau.policies.pi05_mem.modeling_pi05 import PI05MemFlowMatching
+
+        fake = _make_embed_prefix_stub()
+        bsize = 2
+        t_state = 4
+        kwargs = _embed_prefix_default_inputs(batch_size=bsize, t_state=t_state)
+        kwargs["obs_history_is_pad"] = torch.ones(bsize, t_state, dtype=torch.bool)
+
+        _, pad_masks, _, _ = PI05MemFlowMatching.embed_prefix(fake, **kwargs)
+
+        state_slice = _state_slice_indices(prompt_len=3, n_video_tokens=3, t_state=t_state)
+        state_mask = pad_masks[:, state_slice]
+        assert state_mask.shape == (bsize, t_state)
+
+        for i in range(bsize):
+            assert state_mask[i, -1].item() is True, (
+                f"sample {i}: current state token (T-1) is masked out — the "
+                f"history_state_drop_prob augmentation would condition on no "
+                f"state at all. state_mask = {state_mask[i].tolist()}"
+            )
+        assert (~state_mask[:, :-1]).all().item() is True
+
+    def test_masked_state_zeroed_before_projection_current_preserved(self):
+        """Defense-in-depth (pi05_mem): masked state steps are zeroed *after*
+        normalization but *before* ``state_proj``; the current step keeps its
+        real value, so dropped history cannot leak even if the attention mask
+        later regresses.
+        """
+        from opentau.policies.pi05_mem.modeling_pi05 import PI05MemFlowMatching
+
+        fake = _make_embed_prefix_stub()
+        bsize = 2
+        t_state = 4
+        kwargs = _embed_prefix_default_inputs(batch_size=bsize, t_state=t_state)
+        state = torch.arange(1, bsize * t_state * 7 + 1, dtype=torch.float32).reshape(bsize, t_state, 7)
+        kwargs["state"] = state
+        kwargs["obs_history_is_pad"] = torch.ones(bsize, t_state, dtype=torch.bool)
+
+        captured = {}
+
+        def _spy_state_proj(s):
+            captured["state"] = s.clone()
+            return torch.zeros(s.shape[0], s.shape[1], 4, dtype=torch.float32)
+
+        fake.state_proj = _spy_state_proj
+        PI05MemFlowMatching.embed_prefix(fake, **kwargs)
+
+        seen = captured["state"]
+        assert torch.all(seen[:, :-1] == 0)
+        assert torch.equal(seen[:, -1], state[:, -1].to(seen.dtype))
+
+    def test_state_mask_none_branch_assumes_history_padded_keeps_current_real(self):
+        """``obs_history_is_pad = None`` means the caller didn't tell us
+        which slots are real. Post-fix: assume all history is padded so the
+        encoder cannot attend to garbage history slots — but the current
+        step is still real.
+        """
+        from opentau.policies.pi05_mem.modeling_pi05 import PI05MemFlowMatching
+
+        fake = _make_embed_prefix_stub()
+        bsize = 2
+        t_state = 4
+        kwargs = _embed_prefix_default_inputs(batch_size=bsize, t_state=t_state)
+        kwargs["obs_history_is_pad"] = None
+
+        _, pad_masks, _, _ = PI05MemFlowMatching.embed_prefix(fake, **kwargs)
+
+        state_slice = _state_slice_indices(prompt_len=3, n_video_tokens=3, t_state=t_state)
+        state_mask = pad_masks[:, state_slice]
+        assert state_mask.shape == (bsize, t_state)
+
+        for i in range(bsize):
+            assert state_mask[i, -1].item() is True
+            assert (~state_mask[i, :-1]).all().item() is True
+
+    def test_state_mask_partial_history_pad_preserves_current(self):
+        """Mixed pad pattern (typical of natural episode-boundary padding):
+        some history slots padded, current step real -> state_mask matches
+        ``~obs_history_is_pad`` exactly, with the override a no-op since the
+        current bit was already True.
+        """
+        from opentau.policies.pi05_mem.modeling_pi05 import PI05MemFlowMatching
+
+        fake = _make_embed_prefix_stub()
+        bsize = 2
+        t_state = 4
+        kwargs = _embed_prefix_default_inputs(batch_size=bsize, t_state=t_state)
+        kwargs["obs_history_is_pad"] = torch.tensor([[True, True, False, False], [True, False, False, False]])
+
+        _, pad_masks, _, _ = PI05MemFlowMatching.embed_prefix(fake, **kwargs)
+
+        state_slice = _state_slice_indices(prompt_len=3, n_video_tokens=3, t_state=t_state)
+        state_mask = pad_masks[:, state_slice]
+        torch.testing.assert_close(
+            state_mask,
+            torch.tensor([[False, False, True, True], [False, True, True, True]]),
+        )
+
+    def test_state_mask_does_not_mutate_obs_history_is_pad(self):
+        """The override path must not mutate the caller's
+        ``obs_history_is_pad`` (it is also threaded into ``embed_video``
+        for the temporal attention mask — mutating it there would cause
+        cross-call corruption).
+        """
+        from opentau.policies.pi05_mem.modeling_pi05 import PI05MemFlowMatching
+
+        fake = _make_embed_prefix_stub()
+        bsize = 1
+        t_state = 4
+        kwargs = _embed_prefix_default_inputs(batch_size=bsize, t_state=t_state)
+        original_pad = torch.ones(bsize, t_state, dtype=torch.bool)
+        kwargs["obs_history_is_pad"] = original_pad
+        snapshot = original_pad.clone()
+
+        PI05MemFlowMatching.embed_prefix(fake, **kwargs)
+
+        torch.testing.assert_close(original_pad, snapshot)
+
+
+# `_build_history_batch` emits ``obs_history_is_pad`` so the encoder can use
+# real mid-episode history while still masking start-of-episode zero-fill.
+# Without this emit, the encoder's None-fallback masks ALL history at
+# inference (mid-episode regression flagged in pi07's PR #253 review and
+# inherited from pi05_mem's original design).
+
+
+class TestBuildHistoryBatchEmitsObsHistoryIsPad:
     @staticmethod
-    def _build_siglip_and_projector():
-        """Construct a fresh, randomly-initialized SigLIP + projector pair
-        with the same config PaliGemma uses."""
-        from transformers import PaliGemmaConfig, SiglipVisionConfig, SiglipVisionModel
-        from transformers.models.paligemma.modeling_paligemma import (
-            PaliGemmaMultiModalProjector,
-        )
+    def _make_policy_stub(*, n_obs_steps: int, history_interval: int, image_keys: list[str]):
+        """Construct a partial PI05MemPolicy that exposes only the attrs
+        ``_build_history_batch`` reads.
+        """
+        import types
 
-        vision_cfg_dict = {
-            "hidden_size": 1152,
-            "intermediate_size": 4304,
-            "model_type": "siglip_vision_model",
-            "num_attention_heads": 16,
-            "num_hidden_layers": 27,
-            "num_image_tokens": 256,
-            "patch_size": 14,
-            "image_size": 224,
-            "projection_dim": 2048,
-            "projector_hidden_act": "gelu_fast",
-            "vision_use_head": False,
+        from opentau.policies.pi05_mem.modeling_pi05 import PI05MemPolicy
+
+        policy = PI05MemPolicy.__new__(PI05MemPolicy)
+        buf_size = (n_obs_steps - 1) * history_interval + 1
+        policy.config = types.SimpleNamespace(
+            n_obs_steps=n_obs_steps,
+            history_interval=history_interval,
+            obs_buffer_size=buf_size,
+            image_features=dict.fromkeys(image_keys),
+        )
+        policy._state_buffer = None
+        policy._obs_buffers = None
+        return policy
+
+    def _make_batch(self, image_keys: list[str], state_dim: int = 4) -> dict:
+        return {
+            "state": torch.zeros(1, state_dim),
+            **{k: torch.zeros(1, 3, 8, 8) for k in image_keys},
         }
-        vision_tower = SiglipVisionModel(SiglipVisionConfig(**vision_cfg_dict))
-        pali_cfg = PaliGemmaConfig(
-            vision_config=vision_cfg_dict,
-            text_config={"hidden_size": 2048, "model_type": "gemma", "vocab_size": 257152},
-        )
-        projector = PaliGemmaMultiModalProjector(pali_cfg)
-        return vision_tower, projector
 
-    def _make_encoder(self, num_frames: int = 2, spacetime_stride: int = 4):
-        from opentau.policies.pi05_mem.video_encoder import SpaceTimeSiglipVideoEncoder
+    def test_first_step_marks_all_but_current_padded(self):
+        """At episode start, only the very first observation is in the
+        buffer; every other slot in the requested history was zero-filled.
+        Mask should be ``[True, ..., True, False]`` — the canonical case
+        the Bug A fix protects against contamination from.
+        """
+        policy = self._make_policy_stub(n_obs_steps=4, history_interval=1, image_keys=["camera0"])
+        out = policy._build_history_batch(self._make_batch(["camera0"]))
 
-        vision_tower, projector = self._build_siglip_and_projector()
-        return SpaceTimeSiglipVideoEncoder(
-            vision_tower=vision_tower,
-            multi_modal_projector=projector,
-            num_frames=num_frames,
-            spacetime_layer_stride=spacetime_stride,
-        )
+        assert "obs_history_is_pad" in out
+        assert out["obs_history_is_pad"].shape == (1, 4)
+        assert out["obs_history_is_pad"].dtype == torch.bool
+        assert out["obs_history_is_pad"].tolist() == [[True, True, True, False]]
 
-    def test_forward_shape(self):
-        encoder = self._make_encoder(num_frames=2)
-        encoder.eval()
-        with torch.no_grad():
-            video = torch.rand(1, 2, 3, 224, 224)
-            out = encoder(video)
-        assert out.shape == (1, 256, 2048)
-        assert out.dtype == torch.float32
+    def test_buffer_full_emits_all_false(self):
+        """Once the buffer is full (after ``obs_buffer_size`` calls), every
+        slot maps to a real observation — mask is all-False. This is the
+        mid-episode case the previous behavior regressed: with no emit, the
+        encoder masked these real frames out via the None-fallback.
+        """
+        policy = self._make_policy_stub(n_obs_steps=4, history_interval=2, image_keys=["camera0"])
+        # obs_buffer_size = (4-1)*2 + 1 = 7. Need 7 calls to fill.
+        batch = self._make_batch(["camera0"])
+        for _ in range(7):
+            out = policy._build_history_batch(batch)
+        assert out["obs_history_is_pad"].tolist() == [[False, False, False, False]]
 
-    def test_wrong_num_frames_raises(self):
-        encoder = self._make_encoder(num_frames=4)
-        encoder.eval()
-        with torch.no_grad(), pytest.raises(ValueError, match="frames"):
-            encoder(torch.rand(1, 2, 3, 224, 224))
+    def test_partial_fill_marks_only_unfilled_slots(self):
+        """After ``k < obs_buffer_size`` calls, the leading slots are still
+        virtual past-steps. With ``n_obs_steps=4, history_interval=2``
+        (buffer_size=7), after 4 calls the deque has 4 entries -> ``missing
+        = 3`` -> slots with ``i*interval - 3 < 0`` are padded: i=0 -> -3 (T),
+        i=1 -> -1 (T), i=2 -> 1 (F), i=3 -> 3 (F). Mask = [T, T, F, F].
+        """
+        policy = self._make_policy_stub(n_obs_steps=4, history_interval=2, image_keys=["camera0"])
+        batch = self._make_batch(["camera0"])
+        for _ in range(4):
+            out = policy._build_history_batch(batch)
+        assert out["obs_history_is_pad"].tolist() == [[True, True, False, False]]
 
-    def test_wrong_ndim_raises(self):
-        encoder = self._make_encoder(num_frames=2)
-        encoder.eval()
-        with torch.no_grad(), pytest.raises(ValueError, match="5D"):
-            encoder(torch.rand(2, 3, 224, 224))
+    def test_mask_is_broadcast_over_batch(self):
+        """The buffer is shared across batch elements, so the (B, T) mask is
+        the same across the batch dim. Verify by emitting from a B=3 batch.
+        """
+        policy = self._make_policy_stub(n_obs_steps=4, history_interval=1, image_keys=["camera0"])
+        batch = {
+            "state": torch.zeros(3, 4),
+            "camera0": torch.zeros(3, 3, 8, 8),
+        }
+        out = policy._build_history_batch(batch)
 
-    def test_wrapped_layer_count(self):
-        """Verify every ``stride``-th layer (1-indexed from the Nth) is wrapped."""
-        from opentau.policies.pi05_mem.video_encoder import SpaceTimeEncoderLayerWrapper
+        assert out["obs_history_is_pad"].shape == (3, 4)
+        assert torch.all(out["obs_history_is_pad"] == out["obs_history_is_pad"][0:1])
 
-        encoder = self._make_encoder(num_frames=2, spacetime_stride=4)
-        layers = encoder.vision_tower.vision_model.encoder.layers
-        wrapped_indices = [
-            i for i, layer in enumerate(layers) if isinstance(layer, SpaceTimeEncoderLayerWrapper)
-        ]
-        # 27 SigLIP layers; every 4th starting at index 3 -> [3, 7, 11, 15, 19, 23]
-        assert wrapped_indices == [3, 7, 11, 15, 19, 23]
+    def test_state_and_camera_padding_match_emitted_mask(self):
+        """The emitted mask must agree slot-for-slot with the actual
+        zero-padding pattern of state and camera tensors.
+        """
+        policy = self._make_policy_stub(n_obs_steps=3, history_interval=1, image_keys=["camera0"])
+        batch = {
+            "state": torch.full((1, 4), 7.0),
+            "camera0": torch.full((1, 3, 8, 8), 5.0),
+        }
+        out = policy._build_history_batch(batch)
+        # After one call: missing = 2; mask = [True, True, False].
+        is_pad = out["obs_history_is_pad"][0]  # (T,)
+        state = out["state"][0]  # (T, D)
+        cam = out["camera0"][0]  # (T, C, H, W)
+        for t, padded in enumerate(is_pad.tolist()):
+            if padded:
+                assert torch.all(state[t] == 0.0), f"state[{t}] not zero-filled"
+                assert torch.all(cam[t] == 0.0), f"camera[{t}] not zero-filled"
+            else:
+                assert torch.all(state[t] == 7.0), f"state[{t}] zero-filled but mask says real"
+                assert torch.all(cam[t] == 5.0), f"camera[{t}] zero-filled but mask says real"
 
-    def test_temporal_pe_on_base_layer_device(self):
-        """The temporal PE buffer must be constructed on the base layer's
-        device/dtype, not default CPU.
 
-        Regression test for a bug where PaliGemma was moved to a non-default
-        device BEFORE the encoder wrapped its layers, leaving the wrapper's
-        PE on CPU. Uses a bfloat16 cast as a proxy for "parent was moved
-        before wrapping" (dtype and device are moved by the same .to()
-        mechanism, so fixing one catches the other)."""
-        import copy
+class TestPI05MemExecutionHorizon:
+    """Regression coverage for ``n_action_steps`` as a short execution horizon.
 
-        from opentau.policies.pi05_mem.video_encoder import (
-            SpaceTimeEncoderLayerWrapper,
-            SpaceTimeSiglipVideoEncoder,
-        )
+    ``chunk_size`` is the trained prediction horizon (always decoded);
+    ``n_action_steps`` (<= chunk_size) is how many actions are executed before
+    re-querying. ``n_action_steps < chunk_size`` used to broadcast-crash the
+    denoise/MSE paths and trip the queue assert; these CPU tests guard that path.
+    """
 
-        vision_tower, projector = self._build_siglip_and_projector()
-        vision_tower = vision_tower.to(dtype=torch.bfloat16)
-        projector = copy.deepcopy(projector).to(dtype=torch.bfloat16)
+    MAX_STATE_DIM = 32
+    MAX_ACTION_DIM = 32
 
-        SpaceTimeSiglipVideoEncoder(
-            vision_tower=vision_tower,
-            multi_modal_projector=projector,
-            num_frames=4,
-            spacetime_layer_stride=4,
-        )
-
-        ref_param = next(vision_tower.parameters())
-        for layer in vision_tower.vision_model.encoder.layers:
-            if isinstance(layer, SpaceTimeEncoderLayerWrapper):
-                assert layer._temporal_pe.device == ref_param.device, (
-                    f"PE device {layer._temporal_pe.device} != vision_tower {ref_param.device}"
-                )
-                assert layer._temporal_pe.dtype == ref_param.dtype, (
-                    f"PE dtype {layer._temporal_pe.dtype} != vision_tower {ref_param.dtype}"
-                )
-
-    def test_forward_after_external_dtype_cast(self):
-        """End-to-end forward must succeed when vision_tower was moved to a
-        different dtype BEFORE wrapping (mirrors the GPU load flow of
-        ``paligemma.to(cuda/bf16)`` then construct encoder)."""
-        import copy
-
-        from opentau.policies.pi05_mem.video_encoder import SpaceTimeSiglipVideoEncoder
-
-        vision_tower, projector = self._build_siglip_and_projector()
-        vision_tower = vision_tower.to(dtype=torch.bfloat16)
-        projector = copy.deepcopy(projector).to(dtype=torch.bfloat16)
-
-        encoder = SpaceTimeSiglipVideoEncoder(
-            vision_tower=vision_tower,
-            multi_modal_projector=projector,
-            num_frames=4,
-            spacetime_layer_stride=4,
-        ).eval()
-        with torch.no_grad():
-            out = encoder(torch.rand(1, 4, 3, 224, 224, dtype=torch.bfloat16))
-        assert out.shape == (1, 256, 2048)
-        assert out.dtype == torch.bfloat16
-
-    def test_state_dict_keys_match_vanilla_siglip(self):
-        """The wrapped vision_tower's state_dict must have identical keys to
-        an unwrapped SigLIP. This guarantees that a pi05 checkpoint loads
-        without key remapping."""
-        from transformers import SiglipVisionModel
-
-        vision_tower, projector = self._build_siglip_and_projector()
-        reference_keys = set(SiglipVisionModel(vision_tower.config).state_dict().keys())
-
-        from opentau.policies.pi05_mem.video_encoder import SpaceTimeSiglipVideoEncoder
-
-        SpaceTimeSiglipVideoEncoder(
-            vision_tower=vision_tower,
-            multi_modal_projector=projector,
-            num_frames=4,
-            spacetime_layer_stride=4,
-        )
-        wrapped_keys = set(vision_tower.state_dict().keys())
-        assert wrapped_keys == reference_keys, (
-            f"state_dict keys diverged; extra in wrapped: {wrapped_keys - reference_keys}, "
-            f"missing from wrapped: {reference_keys - wrapped_keys}"
+    @classmethod
+    def _config(cls, chunk_size=10, n_action_steps=3, max_delay=0):
+        # n_obs_steps=1 skips the temporal-history branch in select_action.
+        return PI05MemConfig(
+            n_obs_steps=1,
+            chunk_size=chunk_size,
+            n_action_steps=n_action_steps,
+            max_delay=max_delay,
+            max_state_dim=cls.MAX_STATE_DIM,
+            max_action_dim=cls.MAX_ACTION_DIM,
         )
 
-    def test_single_frame_invariance_structural(self):
-        """At T=1 the wrapper must short-circuit: byte-identical output to a
-        stride-999 (no-wrapping) encoder sharing the exact same underlying
-        weights."""
-        import copy
+    def test_guard_rejects_short_horizon_with_delay(self):
+        # A shortened execution horizon is not compatible with the real-time
+        # delay prefix path; the config must reject it loudly.
+        with pytest.raises(ValueError, match="max_delay"):
+            self._config(chunk_size=10, n_action_steps=3, max_delay=2)
 
-        from opentau.policies.pi05_mem.video_encoder import SpaceTimeSiglipVideoEncoder
+    def test_guard_allows_short_horizon_without_delay(self):
+        cfg = self._config(chunk_size=10, n_action_steps=3, max_delay=0)
+        assert (cfg.chunk_size, cfg.n_action_steps, cfg.max_delay) == (10, 3, 0)
 
+    def test_guard_allows_full_horizon_with_delay(self):
+        # n_action_steps == chunk_size keeps the real-time-delay path available.
+        cfg = self._config(chunk_size=10, n_action_steps=10, max_delay=2)
+        assert cfg.max_delay == 2
+
+    def test_select_action_executes_first_n_then_requeries(self):
+        """Model decodes the full ``chunk_size`` chunk, but ``select_action``
+        executes only the first ``n_action_steps`` before re-querying.
+        """
+        chunk_size, n_steps, bsz = 10, 3, 2
+        cfg = self._config(chunk_size=chunk_size, n_action_steps=n_steps, max_delay=0)
+
+        policy = object.__new__(PI05MemPolicy)
+        policy.config = cfg
+        policy.eval = lambda: None  # bypass nn.Module.eval (no __init__ was run)
+        PI05MemPolicy.reset(policy)
+
+        calls = {"n": 0}
+
+        def fake_sample_actions(batch, noise=None, action_prefix=None, delay=None):
+            # Return a full chunk_size chunk; element value encodes
+            # (call_index * 1000 + timestep) so we can assert which timesteps run.
+            calls["n"] += 1
+            ts = torch.arange(chunk_size, dtype=torch.float32).reshape(1, chunk_size, 1)
+            return (calls["n"] * 1000 + ts).expand(bsz, chunk_size, self.MAX_ACTION_DIM).clone()
+
+        policy.sample_actions = fake_sample_actions
+        batch = {"state": torch.zeros(bsz, self.MAX_STATE_DIM)}
+
+        # First n_steps actions all come from a single decode (call 1), in order.
+        acts = [PI05MemPolicy.select_action(policy, batch) for _ in range(n_steps)]
+        assert calls["n"] == 1
+        assert [tuple(a.shape) for a in acts] == [(bsz, self.MAX_ACTION_DIM)] * n_steps
+        assert [a[0, 0].item() for a in acts] == [1000.0, 1001.0, 1002.0]
+
+        # Queue drained after n_action_steps -> next call re-queries (call 2).
+        a_next = PI05MemPolicy.select_action(policy, batch)
+        assert calls["n"] == 2
+        assert a_next[0, 0].item() == 2000.0
+
+
+def _reference_interleaved_mrope(x, positions, max_wavelength=10_000):
+    """Independent reference for interleaved MRoPE used to pin ``apply_rope``.
+
+    Frequency band ``i`` is driven by axis ``i % A`` (round-robin over the
+    temporal/height/width axes), using the same split-half rotation convention
+    as ``apply_rope``.
+    """
+    d_half = x.shape[-1] // 2
+    x = x.to(torch.float32)
+    freq_exponents = (2.0 / x.shape[-1]) * torch.arange(d_half, dtype=torch.float32)
+    timescale = max_wavelength**freq_exponents
+    n_axes = positions.shape[0]
+    radians = torch.empty(x.shape[0], x.shape[1], d_half, dtype=torch.float32)
+    for i in range(d_half):
+        radians[..., i] = positions[i % n_axes].to(torch.float32) / timescale[i]
+    radians = radians[..., None, :]
+    sin, cos = torch.sin(radians), torch.cos(radians)
+    x1, x2 = x.split(d_half, dim=-1)
+    res = torch.empty_like(x)
+    res[..., :d_half] = x1 * cos - x2 * sin
+    res[..., d_half:] = x2 * cos + x1 * sin
+    return res
+
+
+class TestInterleavedMRoPE:
+    """Unit tests for the interleaved-MRoPE position machinery (rope_type=
+    'mrope_interleaved'). All pure-tensor — no PaliGemma init required."""
+
+    def test_apply_rope_degenerates_to_1d_when_axes_equal(self):
+        """MRoPE with t == h == w must be bit-identical to 1-D RoPE — this is
+        the guarantee that text-style tokens rotate exactly as before, so a
+        'rope' checkpoint's non-video tokens are unchanged."""
         torch.manual_seed(0)
-        vision_tower, projector = self._build_siglip_and_projector()
-        # Deep-copy so the two encoders have independent-but-identical weights;
-        # otherwise wrapping mutates the shared vision_tower.
-        vt_no_st = copy.deepcopy(vision_tower)
-        proj_no_st = copy.deepcopy(projector)
-        vt_st = vision_tower
-        proj_st = projector
+        b, length, heads, dim = 2, 5, 3, 8
+        x = torch.randn(b, length, heads, dim)
+        pos_1d = torch.arange(length).expand(b, length)  # [B, L]
 
-        enc_no_st = SpaceTimeSiglipVideoEncoder(
-            vision_tower=vt_no_st,
-            multi_modal_projector=proj_no_st,
-            num_frames=1,
-            spacetime_layer_stride=999,  # > 27 -> no layers wrapped
-        ).eval()
-        enc_st = SpaceTimeSiglipVideoEncoder(
-            vision_tower=vt_st,
-            multi_modal_projector=proj_st,
-            num_frames=1,
-            spacetime_layer_stride=4,  # 6 layers wrapped
-        ).eval()
+        out_1d = apply_rope(x, pos_1d)
+        out_mrope = apply_rope(x, torch.stack([pos_1d, pos_1d, pos_1d], dim=0))  # [3, B, L]
 
-        # With the current design, state_dict keys are identical between the
-        # two — adopt-submodules wrapping doesn't introduce .base_layer. keys.
-        assert set(vt_no_st.state_dict().keys()) == set(vt_st.state_dict().keys())
+        torch.testing.assert_close(out_1d, out_mrope, rtol=0, atol=0)
 
-        video = torch.rand(1, 1, 3, 224, 224)
-        with torch.no_grad():
-            out_no_st = enc_no_st(video)
-            out_st = enc_st(video)
+    def test_apply_rope_matches_reference_with_distinct_axes(self):
+        """With distinct (t, h, w), ``apply_rope`` must match the independent
+        round-robin reference. dim=12 -> d_half=6 -> every axis owns >=1 band."""
+        torch.manual_seed(1)
+        b, length, heads, dim = 2, 4, 2, 12
+        x = torch.randn(b, length, heads, dim)
+        t = torch.randint(0, 7, (b, length))
+        h = torch.randint(0, 7, (b, length))
+        w = torch.randint(0, 7, (b, length))
+        positions = torch.stack([t, h, w], dim=0)  # [3, B, L]
 
-        torch.testing.assert_close(out_st, out_no_st, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(apply_rope(x, positions), _reference_interleaved_mrope(x, positions))
+
+    def test_apply_rope_unused_axis_does_not_change_output(self):
+        """dim=8 -> d_half=4 -> bands use axes [t, h, w, t]; the w axis still
+        participates (band 2). dim=4 -> d_half=2 -> bands [t, h] only, so w is
+        unused and perturbing it is a no-op."""
+        torch.manual_seed(2)
+        x = torch.randn(1, 1, 1, 4)  # d_half=2 -> only axes t, h are read
+        base = torch.tensor([[3]])
+        pos_a = torch.stack([base, base + 1, base + 5], dim=0)
+        pos_b = torch.stack([base, base + 1, base + 99], dim=0)  # only w differs
+        torch.testing.assert_close(apply_rope(x, pos_a), apply_rope(x, pos_b), rtol=0, atol=0)
+
+    def test_build_prefix_positions_video_then_text(self):
+        """Video block: t=base, h=base+row, w=base+col (row-major). The cursor
+        then advances by ``grid`` (not grid*grid) and text continues 1-D."""
+        grid = 2  # 2x2 = 4 patches
+        video_mask = torch.ones(1, grid * grid, dtype=torch.bool)
+        text_mask = torch.ones(1, 3, dtype=torch.bool)
+
+        pos = build_mrope_prefix_positions([video_mask, text_mask], [True, False], grid)
+
+        assert pos.shape == (3, 1, grid * grid + 3)
+        # Video patches in row-major order: (r, c) = (0,0),(0,1),(1,0),(1,1).
+        torch.testing.assert_close(pos[0, 0], torch.tensor([0, 0, 0, 0, 2, 3, 4]))  # temporal
+        torch.testing.assert_close(pos[1, 0], torch.tensor([0, 0, 1, 1, 2, 3, 4]))  # height
+        torch.testing.assert_close(pos[2, 0], torch.tensor([0, 1, 0, 1, 2, 3, 4]))  # width
+
+    def test_build_prefix_positions_absent_video_does_not_advance(self):
+        """A padded (absent) video must not advance the cursor, so the
+        following text still starts at position 0."""
+        grid = 2
+        video_mask = torch.zeros(1, grid * grid, dtype=torch.bool)  # absent
+        text_mask = torch.ones(1, 3, dtype=torch.bool)
+
+        pos = build_mrope_prefix_positions([video_mask, text_mask], [True, False], grid)
+
+        # Text begins at cursor 0 (video advanced nothing). The video block
+        # still carries h/w spatial structure (masked downstream, not zeroed),
+        # so only the text region is text-style (t == h == w).
+        torch.testing.assert_close(pos[0, 0, -3:], torch.tensor([0, 1, 2]))
+        assert torch.equal(pos[0, :, -3:], pos[1, :, -3:])
+        assert torch.equal(pos[1, :, -3:], pos[2, :, -3:])
+
+    def test_build_prefix_positions_text_padding_advances_by_real_tokens(self):
+        """Padded text tokens repeat the prior position and don't advance the
+        cursor; only real tokens do (mirrors cumsum(pad_masks) - 1)."""
+        text_mask = torch.tensor([[True, False, True]])  # 2 real tokens
+        next_mask = torch.ones(1, 2, dtype=torch.bool)
+
+        pos = build_mrope_prefix_positions([text_mask, next_mask], [False, False], grid=2)
+
+        # local cumsum(mask)-1 = [0, 0, 1]; cursor advances by 2 -> next [2, 3].
+        torch.testing.assert_close(pos[0, 0], torch.tensor([0, 0, 1, 2, 3]))
+
+    def test_build_prefix_positions_per_sample_video_presence(self):
+        """Video presence is per-sample: an absent video for one sample must
+        not advance that sample's cursor while the present one advances by
+        grid."""
+        grid = 2
+        video_mask = torch.tensor([[True] * 4, [False] * 4])  # sample 0 present, 1 absent
+        text_mask = torch.ones(2, 2, dtype=torch.bool)
+
+        pos = build_mrope_prefix_positions([video_mask, text_mask], [True, False], grid)
+
+        # Sample 0: text after grid -> [2, 3]; sample 1: text from 0 -> [0, 1].
+        torch.testing.assert_close(pos[0, :, -2:], torch.tensor([[2, 3], [0, 1]]))
+
+    def test_suffix_positions_continue_from_prefix_max(self):
+        """Suffix offset = max prefix position over the cross region + 1, and
+        the suffix is text-style (t == h == w)."""
+        grid = 2
+        video_mask = torch.ones(1, grid * grid, dtype=torch.bool)
+        text_mask = torch.ones(1, 3, dtype=torch.bool)
+        prefix_pos = build_mrope_prefix_positions([video_mask, text_mask], [True, False], grid)
+        prefix_pad = torch.ones(1, 7, dtype=torch.bool)
+        # max prefix position is 4 -> suffix starts at 5.
+        suffix_mask = torch.ones(1, 3, dtype=torch.bool)
+
+        suffix_pos = mrope_suffix_position_ids(prefix_pos, prefix_pad, suffix_mask, num_cross_att_tokens=7)
+
+        assert suffix_pos.shape == (3, 1, 3)
+        for axis in range(3):
+            torch.testing.assert_close(suffix_pos[axis, 0], torch.tensor([5, 6, 7]))
+
+    def test_suffix_positions_respect_cross_region_slice(self):
+        """Excluding trailing tokens (e.g. discrete actions) from the cross
+        region lowers the offset to the max over the retained prefix only."""
+        # Prefix positions 0..6 across 7 tokens; exclude the last 3 from cross.
+        prefix_scalar = torch.arange(7).reshape(1, 7)
+        prefix_pos = torch.stack([prefix_scalar, prefix_scalar, prefix_scalar], dim=0)
+        prefix_pad = torch.ones(1, 7, dtype=torch.bool)
+        suffix_mask = torch.ones(1, 2, dtype=torch.bool)
+
+        suffix_pos = mrope_suffix_position_ids(prefix_pos, prefix_pad, suffix_mask, num_cross_att_tokens=4)
+
+        # max over first 4 prefix positions (0..3) is 3 -> offset 4 -> [4, 5].
+        torch.testing.assert_close(suffix_pos[0, 0], torch.tensor([4, 5]))
+
+    def test_suffix_offset_ignores_padded_video_block(self):
+        """An absent video must not inflate the suffix offset. Its patch block
+        still carries h/w = base..base+grid-1, but those tokens are padded, so
+        the offset must continue right after the real text (no position gap)."""
+        grid = 2  # absent video would otherwise push the max to grid-1 = 1
+        video_mask = torch.zeros(1, grid * grid, dtype=torch.bool)  # absent
+        text_mask = torch.ones(1, 2, dtype=torch.bool)  # 2 real tokens at pos 0,1
+        prefix_pos = build_mrope_prefix_positions([video_mask, text_mask], [True, False], grid)
+        prefix_pad = torch.cat([video_mask, text_mask], dim=1)  # [1, 6]
+        suffix_mask = torch.ones(1, 2, dtype=torch.bool)
+
+        suffix_pos = mrope_suffix_position_ids(
+            prefix_pos, prefix_pad, suffix_mask, num_cross_att_tokens=grid * grid + 2
+        )
+
+        # Real content ends at pos 1 -> offset 2 (NOT base+grid). No gap.
+        torch.testing.assert_close(suffix_pos[0, 0], torch.tensor([2, 3]))
+
+    def test_suffix_offset_is_compacted_cursor_not_token_count(self):
+        """Cross region = present video then absent video. The offset is the
+        MRoPE cursor (`grid`), since a present video compacts grid*grid patches
+        into `grid` position units and the absent video adds nothing — NOT the
+        1-D token count (which would be grid*grid)."""
+        grid = 2
+        present = torch.ones(1, grid * grid, dtype=torch.bool)
+        absent = torch.zeros(1, grid * grid, dtype=torch.bool)
+        prefix_pos = build_mrope_prefix_positions([present, absent], [True, True], grid)
+        prefix_pad = torch.cat([present, absent], dim=1)  # [1, 8]
+        suffix_mask = torch.ones(1, 1, dtype=torch.bool)
+
+        suffix_pos = mrope_suffix_position_ids(
+            prefix_pos, prefix_pad, suffix_mask, num_cross_att_tokens=2 * grid * grid
+        )
+
+        # Compacted cursor == grid (2), not the grid*grid (4) token count.
+        torch.testing.assert_close(suffix_pos[0, 0], torch.tensor([grid]))

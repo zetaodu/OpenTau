@@ -19,9 +19,10 @@ import logging
 import re
 from copy import deepcopy
 from importlib import import_module
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
+import packaging.version
 import pytest
 import torch
 from PIL import Image
@@ -37,6 +38,7 @@ from opentau.datasets.utils import (
     unflatten_dict,
 )
 from tests.fixtures.constants import DUMMY_CHW, DUMMY_HWC, DUMMY_REPO_ID
+from tests.utils import retry_on_hf_flakiness
 
 
 @pytest.fixture
@@ -70,6 +72,323 @@ def test_dataset_initialization(tmp_path, lerobot_dataset_factory):
     assert dataset.episodes == kwargs["episodes"]
     assert dataset.num_episodes == len(kwargs["episodes"])
     assert dataset.num_frames == len(dataset)
+
+
+def _assert_episode_row_alignment(dataset) -> None:
+    """For each episode, verify hf_dataset rows in [from:to] all carry that episode_index.
+
+    This catches the case where hf_dataset row order disagrees with the order
+    used to build episode_data_index/epi2idx (e.g. unsorted self.episodes vs.
+    sorted-by-filename row layout from Dataset.from_parquet).
+    """
+    # Reach into the underlying pa.Table to bypass the set_transform=hf_transform_to_torch
+    # set in load_hf_dataset — calling `hf_dataset["episode_index"]` here would
+    # route the column through the torch transform, which is wrong for a raw
+    # episode_index check. Don't "simplify" this without removing the transform.
+    ep_idx_col = dataset.hf_dataset.data.table.column("episode_index").to_pylist()
+    for ep in dataset.episodes:
+        pos = dataset.epi2idx[ep]
+        start = int(dataset.episode_data_index["from"][pos])
+        end = int(dataset.episode_data_index["to"][pos])
+        assert end > start, f"Episode {ep} has empty row span [{start}:{end}]"
+        rows = ep_idx_col[start:end]
+        assert all(e == ep for e in rows), (
+            f"Episode {ep} at hf_dataset[{start}:{end}] has mismatched episode_index values "
+            f"(saw {sorted(set(rows))})"
+        )
+
+
+def test_dataset_unsorted_episodes_row_alignment(tmp_path, lerobot_dataset_factory):
+    """Regression: passing an unsorted episodes list must still yield correct row indexing.
+
+    Before the parquet-loader switch to Dataset.from_parquet, `data_files=[...]` produced
+    rows in self.episodes order, so unsorted picks happened to work. With the
+    glob-based loader, rows come back sorted by filename — so __init__ must sort
+    self.episodes for episode_data_index/epi2idx to line up.
+    """
+    dataset = lerobot_dataset_factory(
+        root=tmp_path / "test",
+        repo_id=DUMMY_REPO_ID,
+        total_episodes=10,
+        total_frames=400,
+        episodes=[6, 2, 5],
+    )
+    assert dataset.episodes == [2, 5, 6], "self.episodes should be sorted at the boundary"
+    _assert_episode_row_alignment(dataset)
+
+
+def test_dataset_sparse_episodes_row_alignment(tmp_path, lerobot_dataset_factory):
+    """Sparse non-contiguous episodes filtered out of a larger corpus stay aligned."""
+    dataset = lerobot_dataset_factory(
+        root=tmp_path / "test",
+        repo_id=DUMMY_REPO_ID,
+        total_episodes=10,
+        total_frames=400,
+        episodes=[3, 7],
+    )
+    assert dataset.episodes == [3, 7]
+    _assert_episode_row_alignment(dataset)
+    # Confirm the filter actually dropped the unselected episodes.
+    ep_idx_col = dataset.hf_dataset.data.table.column("episode_index").to_pylist()
+    assert set(ep_idx_col) == {3, 7}
+
+
+def test_dataset_no_episodes_loads_all(tmp_path, lerobot_dataset_factory):
+    """episodes=None loads every episode and stays aligned with episode_data_index."""
+    dataset = lerobot_dataset_factory(
+        root=tmp_path / "test",
+        repo_id=DUMMY_REPO_ID,
+        total_episodes=4,
+        total_frames=200,
+        episodes=None,
+    )
+    assert dataset.episodes == [0, 1, 2, 3]
+    _assert_episode_row_alignment(dataset)
+
+
+# ---------------------------------------------------------------------------
+# excluded_episodes denylist + selected-episode normalization stats
+# ---------------------------------------------------------------------------
+
+
+def test_excluded_episodes_trims_from_full_set(tmp_path, lerobot_dataset_factory):
+    """excluded_episodes with episodes=None drops the denied indices from the full list."""
+    dataset = lerobot_dataset_factory(
+        root=tmp_path / "test",
+        repo_id=DUMMY_REPO_ID,
+        total_episodes=5,
+        total_frames=250,
+        excluded_episodes=[1, 3],
+    )
+    assert dataset.episodes == [0, 2, 4]
+    # An explicit subset now exists, so subsequent downloads target only the kept set.
+    assert dataset._episodes_were_specified is True
+    _assert_episode_row_alignment(dataset)
+
+
+def test_excluded_episodes_takes_precedence_over_episodes(tmp_path, lerobot_dataset_factory):
+    """An index present in both `episodes` and `excluded_episodes` is excluded."""
+    dataset = lerobot_dataset_factory(
+        root=tmp_path / "test",
+        repo_id=DUMMY_REPO_ID,
+        total_episodes=5,
+        total_frames=250,
+        episodes=[0, 1, 2],
+        excluded_episodes=[1],
+    )
+    assert dataset.episodes == [0, 2]
+    _assert_episode_row_alignment(dataset)
+
+
+def test_excluded_episodes_none_is_noop(tmp_path, lerobot_dataset_factory):
+    """excluded_episodes=None leaves the selection untouched."""
+    dataset = lerobot_dataset_factory(
+        root=tmp_path / "test",
+        repo_id=DUMMY_REPO_ID,
+        total_episodes=4,
+        total_frames=200,
+        episodes=[1, 2],
+        excluded_episodes=None,
+    )
+    assert dataset.episodes == [1, 2]
+
+
+def test_excluded_episodes_emptying_selection_raises(tmp_path, lerobot_dataset_factory):
+    """Denylisting every selected episode is a config error, not a silent empty dataset."""
+    with pytest.raises(ValueError, match="excluded_episodes removed every episode"):
+        lerobot_dataset_factory(
+            root=tmp_path / "test",
+            repo_id=DUMMY_REPO_ID,
+            total_episodes=4,
+            total_frames=200,
+            episodes=[0, 1],
+            excluded_episodes=[0, 1],
+        )
+
+
+def _corrupt_state_std(episodes_stats: dict, ep_idx: int, value: float = 1000.0) -> None:
+    """Inflate one episode's ``state`` std in-place to simulate a corrupt episode."""
+    std = episodes_stats[ep_idx]["stats"]["state"]["std"]
+    episodes_stats[ep_idx]["stats"]["state"]["std"] = [float(value)] * len(std)
+
+
+def test_out_of_selection_corrupt_episode_excluded_from_norm_stats(
+    tmp_path, info_factory, episodes_stats_factory, lerobot_dataset_factory
+):
+    """A corrupt episode OUTSIDE ``episodes`` must not poison the normalization stats.
+
+    Regression for the norm-head bug: the policy normalizer pools ``ds.meta.stats``,
+    which must reflect the SELECTED-episode aggregate, not the full on-disk set.
+    """
+    info = info_factory(total_episodes=3, total_frames=150, total_tasks=1)
+    episodes_stats = episodes_stats_factory(features=info["features"], total_episodes=3)
+    _corrupt_state_std(episodes_stats, ep_idx=0)  # episode 0 is out of the selection below
+
+    dataset = lerobot_dataset_factory(
+        root=tmp_path / "test",
+        repo_id=DUMMY_REPO_ID,
+        total_episodes=3,
+        total_frames=150,
+        info=info,
+        episodes_stats=episodes_stats,
+        episodes=[1, 2],
+    )
+
+    # Selected-episode aggregate is clean (stats_factory uses std=0.25) ...
+    assert np.allclose(dataset.meta.stats["state"]["std"], 0.25)
+    # ... and that selected aggregate is the exact object the mixture will read.
+    assert dataset.stats is dataset.meta.stats
+
+
+def test_corrupt_episode_inside_selection_is_inflated_without_exclusion(
+    tmp_path, info_factory, episodes_stats_factory, lerobot_dataset_factory
+):
+    """Negative control: a corrupt episode INSIDE the selection DOES inflate the std.
+
+    Guards against a false pass in the test above by proving the fixture really
+    injects a poisoned episode that aggregation would otherwise propagate.
+    """
+    info = info_factory(total_episodes=3, total_frames=150, total_tasks=1)
+    episodes_stats = episodes_stats_factory(features=info["features"], total_episodes=3)
+    _corrupt_state_std(episodes_stats, ep_idx=0)
+
+    dataset = lerobot_dataset_factory(
+        root=tmp_path / "test",
+        repo_id=DUMMY_REPO_ID,
+        total_episodes=3,
+        total_frames=150,
+        info=info,
+        episodes_stats=episodes_stats,
+        episodes=[0, 1, 2],
+    )
+    assert np.max(dataset.meta.stats["state"]["std"]) > 1.0
+
+
+def test_excluded_episodes_removes_corrupt_in_selection_from_norm_stats(
+    tmp_path, info_factory, episodes_stats_factory, lerobot_dataset_factory
+):
+    """A corrupt episode inside ``episodes`` can be denylisted to clean the norm stats.
+
+    This is the OpenTau-side mechanism for dropping corrupt-in-selection episodes
+    without editing the data-side episode selection.
+    """
+    info = info_factory(total_episodes=3, total_frames=150, total_tasks=1)
+    episodes_stats = episodes_stats_factory(features=info["features"], total_episodes=3)
+    _corrupt_state_std(episodes_stats, ep_idx=0)
+
+    dataset = lerobot_dataset_factory(
+        root=tmp_path / "test",
+        repo_id=DUMMY_REPO_ID,
+        total_episodes=3,
+        total_frames=150,
+        info=info,
+        episodes_stats=episodes_stats,
+        episodes=[0, 1, 2],
+        excluded_episodes=[0],
+    )
+    assert dataset.episodes == [1, 2]
+    assert np.allclose(dataset.meta.stats["state"]["std"], 0.25)
+
+
+# --- shared selection helpers (also used by fit_fast_tokenizer / diagnose_norm_distribution) ---
+
+
+def test_resolve_selected_episodes_precedence_and_none():
+    from opentau.datasets.lerobot_dataset import resolve_selected_episodes
+
+    # No selection at all -> None ("use everything").
+    assert resolve_selected_episodes([0, 1, 2], None, None) is None
+    # episodes only -> sorted copy.
+    assert resolve_selected_episodes([0, 1, 2, 3], [3, 1], None) == [1, 3]
+    # excluded_episodes only -> full set minus denylist.
+    assert resolve_selected_episodes([0, 1, 2, 3], None, [1, 3]) == [0, 2]
+    # both -> excluded wins on overlap.
+    assert resolve_selected_episodes([0, 1, 2, 3], [0, 1, 2], [1]) == [0, 2]
+    # excluding an index absent from the base is a no-op.
+    assert resolve_selected_episodes([0, 1, 2], [0, 1], [99]) == [0, 1]
+    # an empty denylist behaves like None (no-op), preserving the episodes arg.
+    assert resolve_selected_episodes([0, 1, 2], [0, 1], []) == [0, 1]
+    assert resolve_selected_episodes([0, 1, 2], None, []) is None
+
+
+def test_resolve_selected_episodes_empty_raises():
+    from opentau.datasets.lerobot_dataset import resolve_selected_episodes
+
+    with pytest.raises(ValueError, match="excluded_episodes removed every episode"):
+        resolve_selected_episodes([0, 1], [0, 1], [0, 1], repo_id="x/y")
+
+
+class _StubMeta:
+    """Minimal duck-typed stand-in for LeRobotDatasetMetadata."""
+
+    def __init__(self, version: str, episodes_stats: dict, stats: dict, repo_id: str = "stub/repo"):
+        self.repo_id = repo_id
+        self.episodes_stats = episodes_stats
+        self.episodes = list(episodes_stats)
+        self.stats = stats
+        self._version = packaging.version.parse(version)
+
+
+def _state_stat(std: float, dim: int = 2) -> dict:
+    return {
+        "state": {
+            "min": np.zeros(dim, dtype=np.float32),
+            "max": np.ones(dim, dtype=np.float32),
+            "mean": np.full(dim, 0.5, dtype=np.float32),
+            "std": np.full(dim, float(std), dtype=np.float32),
+            "count": np.array([10]),
+        }
+    }
+
+
+def test_aggregate_selected_stats_v21_excludes_unselected():
+    from opentau.datasets.lerobot_dataset import aggregate_selected_stats
+
+    ep_stats = {0: _state_stat(1000.0), 1: _state_stat(0.25), 2: _state_stat(0.25)}
+    meta = _StubMeta("v2.1", ep_stats, stats=_state_stat(999.0))  # global stats poisoned
+    out = aggregate_selected_stats(meta, episodes=[1, 2])
+    assert np.allclose(out["state"]["std"], 0.25)
+
+
+def test_aggregate_selected_stats_no_selection_returns_meta_stats():
+    from opentau.datasets.lerobot_dataset import aggregate_selected_stats
+
+    sentinel = _state_stat(0.5)
+    meta = _StubMeta("v2.1", {0: _state_stat(0.25)}, stats=sentinel)
+    # No selection -> the global aggregate object is returned verbatim (no recompute).
+    assert aggregate_selected_stats(meta, episodes=None, excluded_episodes=None) is sentinel
+
+
+def test_aggregate_selected_stats_v20_falls_back_to_meta_stats():
+    from opentau.datasets.lerobot_dataset import aggregate_selected_stats
+
+    sentinel = _state_stat(0.5)
+    # v2.0 has no usable per-episode stats; a selection cannot recompute -> fallback.
+    meta = _StubMeta("v2.0", {0: _state_stat(1000.0), 1: _state_stat(0.25)}, stats=sentinel)
+    assert aggregate_selected_stats(meta, episodes=[1]) is sentinel
+
+
+def test_download_files_skips_present_files(tmp_path, lerobot_dataset_factory):
+    """download_files must not call hf_hub_download for files already on disk.
+
+    This is the core of the 429-avoidance fix: a pre-downloaded episode set
+    should make download_files a no-op with zero Hub requests. Constructing
+    the dataset already places every selected-episode file on disk, so a
+    second download_files pass over the same paths must fetch nothing.
+    """
+    dataset = lerobot_dataset_factory(
+        root=tmp_path / "test",
+        repo_id=DUMMY_REPO_ID,
+        total_episodes=10,
+        total_frames=400,
+        episodes=[2, 5, 6],
+    )
+    files = dataset.get_episodes_file_paths()
+    assert files, "expected a non-empty file list for the test to be meaningful"
+    assert all((dataset.root / f).is_file() for f in files), "fixture should pre-place all files"
+    with patch("opentau.datasets.lerobot_dataset.hf_hub_download") as mock_hf_hub_download:
+        dataset.download_files(files)
+    mock_hf_hub_download.assert_not_called()
 
 
 def test_add_frame_missing_task(tmp_path, empty_lerobot_dataset_factory):
@@ -326,6 +645,7 @@ def check_standard_data_format(item, delta_timestamps_params, dataset, train_pip
         ("response", None),
         ("img_is_pad", (train_pipeline_config.num_cams,)),
         ("action_is_pad", (train_pipeline_config.action_chunk,)),
+        ("real_action_dim", ()),
         ("obs_history_is_pad", obs_pad_shape),
     ]
     for i in range(train_pipeline_config.num_cams):
@@ -348,6 +668,10 @@ def check_standard_data_format(item, delta_timestamps_params, dataset, train_pip
         elif key in ("img_is_pad", "action_is_pad", "obs_history_is_pad"):
             assert item[key].shape == shape, f"{key}"
             assert isinstance(item[key], torch.BoolTensor), f"{key}"
+        elif key == "real_action_dim":
+            assert item[key].shape == shape, f"{key}"
+            assert item[key].dtype == torch.long, f"{key}"
+            assert 0 < int(item[key].item()) <= train_pipeline_config.max_action_dim, f"{key}"
 
     # test delta_timestamps — per-feature keys
     dt_mean = delta_timestamps_params[0]
@@ -368,6 +692,8 @@ def check_standard_data_format(item, delta_timestamps_params, dataset, train_pip
         "danaaubakirova/koch_test",
     ],
 )
+@retry_on_hf_flakiness()
+@pytest.mark.network
 def test_lerobot_dataset_factory(dataset_config, train_pipeline_config, repo_id):
     """
     Tests that:
@@ -395,6 +721,8 @@ def test_lerobot_dataset_factory(dataset_config, train_pipeline_config, repo_id)
         "lerobot/aloha_mobile_cabinet",
     ],
 )
+@retry_on_hf_flakiness()
+@pytest.mark.network
 def test_do_not_use_imagenet_stats(dataset_config, train_pipeline_config, repo_id):
     """
     Tests that:
@@ -413,6 +741,258 @@ def test_do_not_use_imagenet_stats(dataset_config, train_pipeline_config, repo_i
     item = dataset[0]
 
     check_standard_data_format(item, delta_timestamps_params, dataset, train_pipeline_config)
+
+
+def test_skip_timestamp_check_bypasses_load_check(tmp_path, lerobot_dataset_factory):
+    """`skip_timestamp_check=True` must suppress the load-time `check_timestamps_sync` call."""
+    with patch("opentau.datasets.lerobot_dataset.check_timestamps_sync") as mock_check:
+        dataset = lerobot_dataset_factory(
+            root=tmp_path / "skip_check_test",
+            skip_timestamp_check=True,
+        )
+
+    assert dataset.skip_timestamp_check is True
+    # Only the load path is exercised here (no save_episode), so the call
+    # count reflects whether the load-time gate was honored.
+    assert mock_check.call_count == 0
+
+
+def test_default_runs_load_check(tmp_path, lerobot_dataset_factory):
+    """Without the flag, the load-time `check_timestamps_sync` runs exactly once."""
+    with patch("opentau.datasets.lerobot_dataset.check_timestamps_sync") as mock_check:
+        dataset = lerobot_dataset_factory(root=tmp_path / "default_check_test")
+
+    assert dataset.skip_timestamp_check is False
+    assert mock_check.call_count == 1
+
+
+def _register_mapping(repo_id):
+    """Temporarily install an empty entry into DATA_FEATURES_NAME_MAPPING.
+
+    `factory.resolve_delta_timestamps` does a hard dict lookup on the mapping;
+    callers that mock out `LeRobotDatasetMetadata` still need an entry to exist
+    or they get a `KeyError`. Returns a no-arg cleanup callable.
+    """
+    from opentau.datasets.standard_data_format_mapping import DATA_FEATURES_NAME_MAPPING
+
+    sentinel = object()
+    original = DATA_FEATURES_NAME_MAPPING.get(repo_id, sentinel)
+    DATA_FEATURES_NAME_MAPPING[repo_id] = {}
+
+    def _cleanup():
+        if original is sentinel:
+            DATA_FEATURES_NAME_MAPPING.pop(repo_id, None)
+        else:
+            DATA_FEATURES_NAME_MAPPING[repo_id] = original
+
+    return _cleanup
+
+
+def test_make_dataset_per_dataset_overrides_win(train_pipeline_config):
+    """When set, `DatasetConfig.{tolerance_s,skip_timestamp_check}` win over mixture defaults."""
+    dataset_cfg = train_pipeline_config.dataset_mixture.datasets[0]
+    cleanup = _register_mapping(dataset_cfg.repo_id)
+    try:
+        dataset_cfg.tolerance_s = 2e-3
+        dataset_cfg.skip_timestamp_check = True
+        train_pipeline_config.dataset_mixture.tolerance_s = 5e-4
+        train_pipeline_config.dataset_mixture.skip_timestamp_check = False
+
+        with (
+            patch("opentau.datasets.factory.LeRobotDatasetMetadata") as mock_meta_cls,
+            patch("opentau.datasets.factory.LeRobotDataset") as mock_ds_cls,
+        ):
+            mock_meta_cls.return_value = MagicMock(features=[])
+            mock_ds_cls.return_value = MagicMock(meta=MagicMock(info={}, stats={}, camera_keys=[]))
+
+            make_dataset(dataset_cfg, train_pipeline_config)
+
+        kwargs = mock_ds_cls.call_args.kwargs
+        assert kwargs["tolerance_s"] == 2e-3
+        assert kwargs["skip_timestamp_check"] is True
+    finally:
+        cleanup()
+
+
+def test_make_dataset_inherits_mixture_defaults(train_pipeline_config):
+    """When per-dataset overrides are None, the mixture-wide defaults flow through."""
+    dataset_cfg = train_pipeline_config.dataset_mixture.datasets[0]
+    cleanup = _register_mapping(dataset_cfg.repo_id)
+    try:
+        # Per-dataset values left at None (the dataclass default).
+        assert dataset_cfg.tolerance_s is None
+        assert dataset_cfg.skip_timestamp_check is None
+        train_pipeline_config.dataset_mixture.tolerance_s = 7e-3
+        train_pipeline_config.dataset_mixture.skip_timestamp_check = True
+
+        with (
+            patch("opentau.datasets.factory.LeRobotDatasetMetadata") as mock_meta_cls,
+            patch("opentau.datasets.factory.LeRobotDataset") as mock_ds_cls,
+        ):
+            mock_meta_cls.return_value = MagicMock(features=[])
+            mock_ds_cls.return_value = MagicMock(meta=MagicMock(info={}, stats={}, camera_keys=[]))
+
+            make_dataset(dataset_cfg, train_pipeline_config)
+
+        kwargs = mock_ds_cls.call_args.kwargs
+        assert kwargs["tolerance_s"] == 7e-3
+        assert kwargs["skip_timestamp_check"] is True
+    finally:
+        cleanup()
+
+
+def test_make_dataset_per_dataset_skip_false_overrides_mixture_true(train_pipeline_config):
+    """`DatasetConfig.skip_timestamp_check=False` must force the check on for one
+    dataset even when the mixture default opts to skip — the override is true
+    bidirectional, not a "set-only-when-True" sentinel.
+    """
+    dataset_cfg = train_pipeline_config.dataset_mixture.datasets[0]
+    cleanup = _register_mapping(dataset_cfg.repo_id)
+    try:
+        dataset_cfg.skip_timestamp_check = False
+        train_pipeline_config.dataset_mixture.skip_timestamp_check = True
+
+        with (
+            patch("opentau.datasets.factory.LeRobotDatasetMetadata") as mock_meta_cls,
+            patch("opentau.datasets.factory.LeRobotDataset") as mock_ds_cls,
+        ):
+            mock_meta_cls.return_value = MagicMock(features=[])
+            mock_ds_cls.return_value = MagicMock(meta=MagicMock(info={}, stats={}, camera_keys=[]))
+
+            make_dataset(dataset_cfg, train_pipeline_config)
+
+        assert mock_ds_cls.call_args.kwargs["skip_timestamp_check"] is False
+    finally:
+        cleanup()
+
+
+def test_make_dataset_per_dataset_val_split_ratio_wins(train_pipeline_config):
+    """A per-dataset `DatasetConfig.val_split_ratio` overrides the mixture default."""
+    dataset_cfg = train_pipeline_config.dataset_mixture.datasets[0]
+    cleanup = _register_mapping(dataset_cfg.repo_id)
+    try:
+        dataset_cfg.val_split_ratio = 0.2
+        train_pipeline_config.dataset_mixture.val_split_ratio = 0.05
+        train_pipeline_config.val_freq = 1  # enable the train/val split branch
+
+        with (
+            patch("opentau.datasets.factory.LeRobotDatasetMetadata") as mock_meta_cls,
+            patch("opentau.datasets.factory.LeRobotDataset") as mock_ds_cls,
+        ):
+            mock_meta_cls.return_value = MagicMock(features=[])
+            mock_ds = MagicMock(meta=MagicMock(info={}, stats={}, camera_keys=[]))
+            mock_ds.__len__.return_value = 100
+            mock_ds.shallow_copy_with_dropout.return_value = mock_ds
+            mock_ds_cls.return_value = mock_ds
+
+            result = make_dataset(dataset_cfg, train_pipeline_config)
+
+        assert isinstance(result, tuple)
+        _, val_dataset = result
+        # 0.2 (per-dataset) wins over 0.05 (mixture): int(100 * 0.2) == 20.
+        assert len(val_dataset) == 20
+    finally:
+        cleanup()
+
+
+def test_make_dataset_inherits_mixture_val_split_ratio(train_pipeline_config):
+    """When the per-dataset `val_split_ratio` is None, the mixture default applies."""
+    dataset_cfg = train_pipeline_config.dataset_mixture.datasets[0]
+    cleanup = _register_mapping(dataset_cfg.repo_id)
+    try:
+        assert dataset_cfg.val_split_ratio is None  # dataclass default (inherit)
+        train_pipeline_config.dataset_mixture.val_split_ratio = 0.1
+        train_pipeline_config.val_freq = 1
+
+        with (
+            patch("opentau.datasets.factory.LeRobotDatasetMetadata") as mock_meta_cls,
+            patch("opentau.datasets.factory.LeRobotDataset") as mock_ds_cls,
+        ):
+            mock_meta_cls.return_value = MagicMock(features=[])
+            mock_ds = MagicMock(meta=MagicMock(info={}, stats={}, camera_keys=[]))
+            mock_ds.__len__.return_value = 100
+            mock_ds.shallow_copy_with_dropout.return_value = mock_ds
+            mock_ds_cls.return_value = mock_ds
+
+            result = make_dataset(dataset_cfg, train_pipeline_config)
+
+        assert isinstance(result, tuple)
+        _, val_dataset = result
+        # None (per-dataset) inherits mixture 0.1: int(100 * 0.1) == 10.
+        assert len(val_dataset) == 10
+    finally:
+        cleanup()
+
+
+def test_make_dataset_per_dataset_val_split_ratio_zero_opts_out(train_pipeline_config):
+    """A per-dataset `val_split_ratio=0.0` opts that dataset out of validation.
+
+    `make_dataset` still returns a `(train, val)` tuple (the branch is gated on
+    `val_freq`, not the ratio), but the val half is empty and all samples stay
+    in train. The empty val `Subset` is harmless in the val mixture: it carries
+    no samples, and `WeightedDatasetMixture._calculate_sample_weights` skips
+    length-0 members regardless of their weight (covered in
+    `test_dataset_mixture.py::...skips_empty_member`).
+    """
+    dataset_cfg = train_pipeline_config.dataset_mixture.datasets[0]
+    cleanup = _register_mapping(dataset_cfg.repo_id)
+    try:
+        dataset_cfg.val_split_ratio = 0.0  # opt this dataset out of validation
+        train_pipeline_config.dataset_mixture.val_split_ratio = 0.05
+        train_pipeline_config.val_freq = 1
+
+        with (
+            patch("opentau.datasets.factory.LeRobotDatasetMetadata") as mock_meta_cls,
+            patch("opentau.datasets.factory.LeRobotDataset") as mock_ds_cls,
+        ):
+            mock_meta_cls.return_value = MagicMock(features=[])
+            mock_ds = MagicMock(meta=MagicMock(info={}, stats={}, camera_keys=[]))
+            mock_ds.__len__.return_value = 100
+            mock_ds.shallow_copy_with_dropout.return_value = mock_ds
+            mock_ds_cls.return_value = mock_ds
+
+            result = make_dataset(dataset_cfg, train_pipeline_config)
+
+        assert isinstance(result, tuple)
+        train_dataset, val_dataset = result
+        assert len(val_dataset) == 0  # int(100 * 0.0) == 0: empty val split
+        assert len(train_dataset) == 100  # every sample remains for training
+    finally:
+        cleanup()
+
+
+def test_subset_meta_shares_episode_metadata_but_isolates_stats():
+    """`_subset_meta` shares the large read-only per-episode metadata by reference
+    while giving each subset an independent aggregated `stats`.
+
+    This is the host-RAM-blowup fix: a blanket `deepcopy(meta)` per train/val
+    subset cloned the per-episode `episodes` / `episodes_stats` (tens of GB for a
+    large per-episode-stats dataset, and copy-on-write surface that OOMs across
+    dataloader workers). They are identical between the split halves and read-only
+    during training, so they must be SHARED; only the small aggregated `stats`
+    may diverge and is deep-copied.
+    """
+    from types import SimpleNamespace
+
+    from opentau.datasets.factory import _subset_meta
+
+    episodes = {0: {"length": 3}, 1: {"length": 5}}
+    episodes_stats = {0: {"action": {"mean": np.zeros(4)}}, 1: {"action": {"mean": np.ones(4)}}}
+    stats = {"action": {"mean": np.zeros(4)}}
+    meta = SimpleNamespace(episodes=episodes, episodes_stats=episodes_stats, stats=stats, info={}, tasks={})
+
+    sub = _subset_meta(meta)
+
+    # Large per-episode structures are shared by reference (no per-subset clone).
+    assert sub.episodes is meta.episodes
+    assert sub.episodes_stats is meta.episodes_stats
+    # The small aggregated stats is an independent deep copy.
+    assert sub.stats is not meta.stats
+    assert sub.stats.keys() == meta.stats.keys()
+    assert np.array_equal(sub.stats["action"]["mean"], meta.stats["action"]["mean"])
+    # Mutating the subset's stats must not bleed into the source's.
+    sub.stats["action"]["mean"][:] = 7.0
+    assert np.array_equal(meta.stats["action"]["mean"], np.zeros(4))
 
 
 # TODO(aliberts): Move to more appropriate location
@@ -904,6 +1484,35 @@ def test_control_mode_warning_emitted_once_per_repo(tmp_path, lerobot_dataset_fa
     assert len(matching) == 1
 
 
+def test_skip_timestamp_warning_emitted_once_per_process(tmp_path, lerobot_dataset_factory, caplog):
+    """`skip_timestamp_check=True` warns exactly once per process across multiple
+    LeRobotDataset instances — locks in the `_SKIP_TIMESTAMP_WARNED` dedup so a
+    heterogeneous mixture of N datasets emits 1 line, not N."""
+    from opentau.datasets import lerobot_dataset as ld_mod
+
+    original = ld_mod._SKIP_TIMESTAMP_WARNED
+    ld_mod._SKIP_TIMESTAMP_WARNED = False
+    try:
+        with caplog.at_level(logging.WARNING):
+            ds_a = lerobot_dataset_factory(
+                root=tmp_path / "skip_warn_a",
+                repo_id="warn-once/skip-ts-a",
+                skip_timestamp_check=True,
+            )
+            ds_b = lerobot_dataset_factory(
+                root=tmp_path / "skip_warn_b",
+                repo_id="warn-once/skip-ts-b",
+                skip_timestamp_check=True,
+            )
+
+        assert ds_a.skip_timestamp_check is True
+        assert ds_b.skip_timestamp_check is True
+        matching = [r for r in caplog.records if "skip_timestamp_check=True" in r.getMessage()]
+        assert len(matching) == 1
+    finally:
+        ld_mod._SKIP_TIMESTAMP_WARNED = original
+
+
 def test_robot_type_and_control_mode_in_meta_info(tmp_path, lerobot_dataset_factory, info_factory):
     """robot_type and control_mode are surfaced as optional fields in the
     standard data format. Verify the underlying meta/info.json values that
@@ -937,3 +1546,50 @@ def test_robot_type_and_control_mode_in_meta_info(tmp_path, lerobot_dataset_fact
     )
     assert ds_without.meta.info["robot_type"] is None
     assert "control_mode" not in ds_without.meta.info
+
+
+def test_retry_random_on_failure_uses_default_attempts():
+    """``retry_random_on_failure`` retries ``DEFAULT_RAND_RETRY_ATTEMPTS`` times.
+
+    Regression for the dead-retry bug: ``_total_rand_attempts`` was never set, so
+    the fallback was 0 -> exactly one attempt -> a single unrecoverable item
+    (e.g. a short consolidated video) aborted the whole run. The default must now
+    drive multiple retries.
+    """
+    from opentau.datasets.lerobot_dataset import DEFAULT_RAND_RETRY_ATTEMPTS, retry_random_on_failure
+
+    assert DEFAULT_RAND_RETRY_ATTEMPTS > 0
+    calls = {"n": 0}
+
+    class _AlwaysFails:
+        def __len__(self):
+            return 16
+
+        @retry_random_on_failure
+        def __getitem__(self, idx):
+            calls["n"] += 1
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match=rf"after {DEFAULT_RAND_RETRY_ATTEMPTS + 1} attempt"):
+        _AlwaysFails()[0]
+    # one initial attempt + DEFAULT_RAND_RETRY_ATTEMPTS retries.
+    assert calls["n"] == DEFAULT_RAND_RETRY_ATTEMPTS + 1
+
+
+def test_retry_random_on_failure_recovers_from_transient_failure():
+    """A transient per-item failure is skipped: the wrapper resamples a different
+    index and returns successfully instead of raising."""
+    from opentau.datasets.lerobot_dataset import retry_random_on_failure
+
+    class _FailsOnce:
+        def __len__(self):
+            return 16
+
+        @retry_random_on_failure
+        def __getitem__(self, idx):
+            if idx == 0:  # the originally-requested (bad) index
+                raise RuntimeError("bad video frame")
+            return idx
+
+    out = _FailsOnce()[0]
+    assert out != 0  # recovered on a resampled index

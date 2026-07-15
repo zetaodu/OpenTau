@@ -181,3 +181,6 @@ cython_debug/
 
 outputs/
 .venv/
+
+# Inference benchmark run artifacts (per-host JSONs, dmon traces, diagnostic dumps)
+benchmark_results/

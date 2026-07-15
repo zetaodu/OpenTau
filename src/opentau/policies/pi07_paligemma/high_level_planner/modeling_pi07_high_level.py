@@ -35,12 +35,17 @@ from transformers import AutoProcessor, AutoTokenizer
 
 from opentau.configs.policies import PreTrainedConfig
 from opentau.policies.normalize import Normalize
+from opentau.policies.normalize import resolve_num_datasets as _num_datasets
 from opentau.policies.pi05.paligemma_with_expert import (
     PaliGemmaWithExpertConfig,
     PaliGemmaWithExpertModel,
 )
 from opentau.policies.pi07_paligemma.high_level_planner.configuration_pi07_high_level import (
     PI07HighLevelPlannerConfig,
+)
+from opentau.policies.pi07_paligemma.low_level.modeling_pi07_low_level import (
+    build_attention_inputs,
+    flash_cuda_active,
 )
 from opentau.policies.pretrained import PreTrainedPolicy, T
 from opentau.utils.accelerate_utils import get_proc_accelerator
@@ -179,26 +184,35 @@ class PI07HighLevelPlannerPolicy(PreTrainedPolicy):
     def __init__(
         self,
         config: PI07HighLevelPlannerConfig,
-        dataset_stats: dict[str, dict[str, Tensor]] | None = None,
+        per_dataset_stats: list[dict[str, dict[str, Tensor]]] | None = None,
+        dataset_names: list[str] | None = None,
     ):
         """Initializes the PI07HighLevelPlannerPolicy.
 
         Args:
             config: Policy configuration instance.
-            dataset_stats: Dataset statistics for input normalization. If not
-                provided here, they must be supplied via ``load_state_dict``
-                before the policy is used.
+            per_dataset_stats: Ordered list of per-dataset stat dicts used to
+                fill the stacked Normalize input-buffer. May be None when
+                constructing for a checkpoint load.
+            dataset_names: Ordered list parallel to ``per_dataset_stats``.
         """
 
         super().__init__(config)
         config.validate_features()
         self.config = config
-        self.normalize_inputs = Normalize(config.input_features, config.normalization_mapping, dataset_stats)
+        num_datasets = _num_datasets(per_dataset_stats, dataset_names, config)
+        self.normalize_inputs = Normalize(
+            config.input_features,
+            config.normalization_mapping,
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
+        )
 
         self.language_tokenizer = AutoTokenizer.from_pretrained("google/paligemma-3b-pt-224")
 
         self.discrete_action_processor = AutoProcessor.from_pretrained(
-            "physical-intelligence/fast", trust_remote_code=True
+            config.discrete_action_tokenizer_path, trust_remote_code=True
         )
         # Get vocab size from processor
         discrete_action_vocab_size = getattr(self.discrete_action_processor, "vocab_size", None)
@@ -271,6 +285,10 @@ class PI07HighLevelPlannerPolicy(PreTrainedPolicy):
         # Now manually load and remap the state dict
         acc = get_proc_accelerator()
         is_main_process = acc.is_main_process if acc else True
+        # Populated inside the try block when skip_normalization_weights fires;
+        # used outside the try/except to gate the inf-buffer guard so the
+        # ValueError is not swallowed by the broad except below.
+        stripped_keys: frozenset[str] = frozenset()
         try:
             # Try to load the pytorch_model.bin or model.safetensors file
             if is_main_process:
@@ -321,18 +339,35 @@ class PI07HighLevelPlannerPolicy(PreTrainedPolicy):
             if remap_count > 0 and is_main_process:
                 print(f"Remapped {remap_count} state dict keys")
 
+            # Strip saved normalize/unnormalize buffers when the user opted in
+            # via config.skip_normalization_weights — see PreTrainedConfig and
+            # PreTrainedPolicy._strip_normalization_buffers_from_state_dict.
+            remapped_state_dict, stripped_keys = cls._strip_normalization_buffers_from_state_dict(
+                remapped_state_dict, model.config, is_main_process=is_main_process
+            )
+
             # Load the remapped state dict into the model
+            # Promote legacy single-dataset Normalize/Unnormalize buffers from
+            # `(*feat_shape,)` to the new `(1, *feat_shape)` stacked layout so pre-PR
+            # checkpoints load via `model.load_state_dict(...)`.
+            model._promote_legacy_norm_buffers_in_state_dict(remapped_state_dict)
             missing_keys, unexpected_keys = model.load_state_dict(remapped_state_dict, strict=False)
 
-            if missing_keys and is_main_process:
-                print(f"Missing keys when loading state dict: {len(missing_keys)} keys")
-                if len(missing_keys) <= 20:
-                    for key in missing_keys:
+            # Hide deliberately-stripped buffer keys from the missing-keys
+            # warning so the noisy log does not directly contradict the INFO
+            # logged just above. ``stripped_keys`` is empty when the flag is
+            # off, so this is a no-op for default loads.
+            unintended_missing = [key for key in missing_keys if key not in stripped_keys]
+
+            if unintended_missing and is_main_process:
+                print(f"Missing keys when loading state dict: {len(unintended_missing)} keys")
+                if len(unintended_missing) <= 20:
+                    for key in unintended_missing:
                         print(f"  - {key}")
                 else:
-                    for key in missing_keys[:20]:
+                    for key in unintended_missing[:20]:
                         print(f"  - {key}")
-                    print(f"  ... and {len(missing_keys) - 20} more")
+                    print(f"  ... and {len(unintended_missing) - 20} more")
 
             if unexpected_keys and is_main_process:
                 print(f"Unexpected keys when loading state dict: {len(unexpected_keys)} keys")
@@ -344,12 +379,17 @@ class PI07HighLevelPlannerPolicy(PreTrainedPolicy):
                         print(f"  - {key}")
                     print(f"  ... and {len(unexpected_keys) - 20} more")
 
-            if not missing_keys and not unexpected_keys and is_main_process:
+            if not unintended_missing and not unexpected_keys and is_main_process:
                 print("All keys loaded successfully!")
 
         except Exception as e:
             if is_main_process:
                 print(f"Warning: Could not remap state dict keys: {e}")
+
+        # Outside the try/except so the ValueError is not swallowed by the
+        # broad except above. The helper no-ops when ``stripped_keys`` is
+        # empty (flag was off or the try block bailed before the strip ran).
+        cls._assert_normalize_buffers_initialized(model, stripped_keys=stripped_keys)
 
         return model
 
@@ -465,7 +505,8 @@ class PI07HighLevelPlannerPolicy(PreTrainedPolicy):
             ``Tensor`` of token IDs with shape ``(batch_size, seq_len)``.
         """
 
-        batch = self.normalize_inputs(batch)
+        dataset_index = self._resolve_dataset_index(batch)
+        batch = self.normalize_inputs(batch, dataset_index)
 
         images, img_masks = self.prepare_images(batch)
         lang_tokens, lang_masks = self.prepare_language(batch)
@@ -494,7 +535,8 @@ class PI07HighLevelPlannerPolicy(PreTrainedPolicy):
             compatibility) and ``"CE"`` (sum of memory and response
             cross-entropy losses).
         """
-        batch = self.normalize_inputs(batch)
+        dataset_index = self._resolve_dataset_index(batch)
+        batch = self.normalize_inputs(batch, dataset_index)
 
         images, img_masks = self.prepare_images(
             batch
@@ -665,17 +707,24 @@ class PI07HighLevelPlannerPolicy(PreTrainedPolicy):
         """Tokenizes the metadata for training.
 
         Wraps each metadata string with an ``<eos>`` suffix, then tokenizes and
-        pads to ``metadata_max_length``.
+        pads to ``metadata_max_length``. Numeric fields (``speed`` / ``quality``
+        / ``mistake`` / ``fps``) are paired with ``_is_pad`` flags — pad-True
+        entries are omitted from the segment string. ``fps`` is the dataset's
+        native frame rate (``torch.long``); when absent or padded the
+        ``fps:`` segment is dropped (no header, no comma).
         """
 
         metadata = []
-        for speed, quality, mistake, speed_is_pad, quality_is_pad, mistake_is_pad in zip(
+        batch_size = batch["state"].shape[0]
+        for speed, quality, mistake, speed_is_pad, quality_is_pad, mistake_is_pad, fps, fps_is_pad in zip(
             batch["speed"],
             batch["quality"],
             batch["mistake"],
             batch["speed_is_pad"],
             batch["quality_is_pad"],
             batch["mistake_is_pad"],
+            batch.get("fps", torch.zeros(batch_size, dtype=torch.long)),
+            batch.get("fps_is_pad", torch.ones(batch_size, dtype=torch.bool)),
             strict=True,
         ):
             segments = []
@@ -687,6 +736,9 @@ class PI07HighLevelPlannerPolicy(PreTrainedPolicy):
 
             if not mistake_is_pad:
                 segments.append(f"Mistake: {str(mistake.item())}, ")
+
+            if not fps_is_pad:
+                segments.append(f"FPS: {str(fps.item())}, ")
 
             metadata.append(f"Metadata: {' '.join(segments)}")
 
@@ -1089,7 +1141,10 @@ class PI07HighLevelPlannerModel(nn.Module):
             metadata_masks,
         )
 
-        vlm_2d_attention_mask = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+        use_flash = flash_cuda_active(self.config.attention_implementation)
+        vlm_2d_attention_mask, vlm_block_ids = build_attention_inputs(
+            use_flash, prefix_pad_masks, prefix_att_masks
+        )
         vlm_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 
         # avoids using discrete action for predicting continuous flow matching action
@@ -1103,6 +1158,7 @@ class PI07HighLevelPlannerModel(nn.Module):
             n_cross_att_tokens=num_cross_att_tokens,
             use_cache=False,
             fill_kv_cache=True,
+            attention_block_ids=vlm_block_ids,
         )
 
         batch_size, seq_len = response_tokens.shape
@@ -1209,7 +1265,10 @@ class PI07HighLevelPlannerModel(nn.Module):
             metadata_tokens=metadata_tokens,
             metadata_masks=metadata_masks,
         )
-        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+        use_flash = flash_cuda_active(self.config.attention_implementation)
+        prefix_att_2d_masks, prefix_block_ids = build_attention_inputs(
+            use_flash, prefix_pad_masks, prefix_att_masks
+        )
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 
         prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None] - 1
@@ -1225,6 +1284,7 @@ class PI07HighLevelPlannerModel(nn.Module):
             n_cross_att_tokens=num_cross_att_tokens,
             use_cache=False,
             fill_kv_cache=True,
+            attention_block_ids=prefix_block_ids,
         )
 
         # initialize memory tokens to empty tensor for storing memory tokens during inference
@@ -1273,7 +1333,8 @@ class PI07HighLevelPlannerModel(nn.Module):
             prefix_pad_masks = torch.cat([prefix_pad_masks, pad_row], dim=1)
             prefix_att_masks = torch.cat([prefix_att_masks, new_att], dim=1)
             num_cross = prefix_pad_masks.shape[1]
-            att_2d_masks = make_att_2d_masks(
+            att_2d_masks, att_block_ids = build_attention_inputs(
+                flash_cuda_active(self.config.attention_implementation),
                 pad_row,
                 new_att,
                 n_cross_att_tokens=num_cross - 1,
@@ -1288,6 +1349,7 @@ class PI07HighLevelPlannerModel(nn.Module):
                 n_cross_att_tokens=num_cross,
                 use_cache=True,
                 fill_kv_cache=True,
+                attention_block_ids=att_block_ids,
             )
 
         # initialize response tokens to empty tensor for storing response tokens during inference
@@ -1409,7 +1471,8 @@ class PI07HighLevelPlannerModel(nn.Module):
 
         num_cross_att_tokens = prefix_pad_masks.shape[1]
         # create the attention mask for the response tokens
-        att_2d_masks = make_att_2d_masks(
+        att_2d_masks, att_block_ids = build_attention_inputs(
+            flash_cuda_active(self.config.attention_implementation),
             pad_masks,
             att_masks,
             n_cross_att_tokens=num_cross_att_tokens - 1,
@@ -1427,6 +1490,7 @@ class PI07HighLevelPlannerModel(nn.Module):
             n_cross_att_tokens=num_cross_att_tokens,
             use_cache=True,
             fill_kv_cache=True,
+            attention_block_ids=att_block_ids,
         )
 
         return (

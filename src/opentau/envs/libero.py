@@ -24,6 +24,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+import einops
 import gymnasium as gym
 import numpy as np
 import torch
@@ -122,6 +123,7 @@ class LiberoEnv(gym.Env):
         camera_name_mapping: dict[str, list[str]] | None = None,
         num_steps_wait: int = 10,
         render_cam: str | None = None,
+        control_freq: int = 20,
     ):
         r"""Initialize the LiberoEnv.
         Args:
@@ -140,6 +142,8 @@ class LiberoEnv(gym.Env):
             camera_name_mapping: Optional mapping from raw camera names to desired observation keys.
             num_steps_wait: Number of no-op steps to take after reset to stabilize the environment.
             render_cam: The camera name to use for rendering. If None, uses the first camera.
+            control_freq: Robosuite control frequency in Hz — how far each ``step`` advances the
+                sim (one control step = ``1 / control_freq`` seconds). Passed to ``OffScreenRenderEnv``.
         """
         super().__init__()
         self.task_id = task_id
@@ -172,6 +176,7 @@ class LiberoEnv(gym.Env):
                 f"got string {self.camera_name_mapping[cam]} for {cam} instead"
             )
         self.num_steps_wait = num_steps_wait
+        self.control_freq = control_freq
         self.episode_index = episode_index
         # Load once and keep
         self._init_states = _get_task_init_states(task_suite, self.task_id) if self.init_states else None
@@ -221,13 +226,15 @@ class LiberoEnv(gym.Env):
         )
 
     def render(self) -> np.ndarray:
-        r"""Render the environment and return a numpy array representing the RGB camera.
-        If `self.render_cam` is set, use that camera; otherwise, use the first camera."""
+        r"""Render an RGB array for video recording. If ``self.render_cam`` is set,
+        use that single camera; otherwise concatenate all configured cameras
+        side-by-side so eval rollout videos show every camera the policy sees."""
         raw_obs = self._env.env._get_observations()
         cams: dict[str, np.ndarray] = self._format_raw_obs(raw_obs)["pixels"]
-        # if `self.render_cam` is not set, use the first camera
-        render_cam = self.render_cam or next(iter(cams))
-        return cams[render_cam]
+        if self.render_cam:
+            return cams[self.render_cam]
+        frames = list(cams.values())  # each (H, W, 3), camera_name order
+        return einops.rearrange(np.stack(frames), "n h w c -> h (n w) c")
 
     def _make_envs_task(self, task_suite: Any, task_id: int = 0):
         task = task_suite.get_task(task_id)
@@ -239,6 +246,7 @@ class LiberoEnv(gym.Env):
             "bddl_file_name": task_bddl_file,
             "camera_heights": self.observation_height,
             "camera_widths": self.observation_width,
+            "control_freq": self.control_freq,
         }
         env = OffScreenRenderEnv(**env_args)
         env.reset()

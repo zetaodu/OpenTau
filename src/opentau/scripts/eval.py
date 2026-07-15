@@ -21,9 +21,11 @@ import os
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 import concurrent.futures as cf
+import csv
 import datetime as dt
 import json
 import logging
+import re
 import threading
 import time
 from collections import defaultdict
@@ -41,7 +43,7 @@ import gymnasium as gym
 import imageio
 import numpy as np
 import torch
-from accelerate import Accelerator
+from accelerate import Accelerator, DistributedType
 from accelerate.utils import gather_object
 from termcolor import colored
 from torch import nn
@@ -49,9 +51,17 @@ from tqdm import trange
 
 from opentau.configs import parser
 from opentau.configs.train import TrainPipelineConfig
+from opentau.envs.configs import LiberoEnv, RoboCasaEnv
 from opentau.envs.factory import make_envs
+from opentau.envs.subgoal import (
+    LiberoLastFrameSubgoalGenerator,
+    RoboCasaGoalFrameSubgoalGenerator,
+    SubgoalImageGenerator,
+)
 from opentau.envs.utils import (
     add_envs_task,
+    add_eval_metadata,
+    add_subgoal_images,
     check_env_attributes_and_types,
     close_envs,
     preprocess_observation,
@@ -76,6 +86,8 @@ def rollout(
     seeds: list[int] | None = None,
     return_observations: bool = False,
     render_callback: Callable[[gym.vector.VectorEnv], None] | None = None,
+    subgoal_generator: SubgoalImageGenerator | None = None,
+    capture_last_frames: bool = False,
 ) -> dict:
     """Run a batched policy rollout once through a batch of environments.
 
@@ -105,6 +117,11 @@ def rollout(
             are returned optionally because they typically take more memory to cache. Defaults to False.
         render_callback: Optional rendering callback to be used after the environments are reset, and after
             every step.
+        capture_last_frames: When True, capture each env's final raw camera observation (the
+            per-camera ``pixels`` dict at the step that env first becomes done) and return it under
+            ``"last_frames"`` as a per-env list of ``{camera_key: HxWx3 uint8}`` (or None for a
+            zero-step env). Memory-cheap (only the final frame per env, not the whole sequence) and
+            independent of ``return_observations``; used to harvest goal frames of successful rollouts.
     Returns:
         The dictionary described above.
     """
@@ -138,15 +155,43 @@ def rollout(
     )
     check_env_attributes_and_types(env)
     successes = np.zeros((env.num_envs,), dtype=bool)
+    subgoal_episode_picked = False
+    # Per-env final raw camera frames ({camera_key: HxWx3 uint8}); only the frame at each env's
+    # done-step is kept (updated every step the env is still live, then frozen).
+    last_frames: list[dict[str, np.ndarray] | None] = [None] * env.num_envs
     while not np.all(done) and step < max_steps:
         # Numpy array to tensor and changing dictionary keys to OpenTau policy format.
         observation = preprocess_observation(observation, cfg=cfg)
         # Infer "task" from attributes of environments.
         # TODO: works with SyncVectorEnv but not AsyncVectorEnv
         observation = add_envs_task(env, observation)
+        observation = add_eval_metadata(observation, cfg=cfg)
+        # Pick the per-env subgoal episode once per rollout (after the env's
+        # task prompts are known), then reuse the cached subgoal tensors on
+        # every step. Matches the "once per episode reset" cadence — each
+        # `rollout()` call corresponds to one `env.reset()`.
+        if subgoal_generator is not None and not subgoal_episode_picked:
+            subgoal_generator.start_episode(observation["prompt"], seeds)
+            subgoal_episode_picked = True
+        observation = add_subgoal_images(observation, subgoal_generator)
 
         if return_observations:
             all_observations.append(deepcopy(observation))
+
+        # Tag the observation with the training-time norm head to use for
+        # per-sample Normalize/Unnormalize. Prefer the
+        # `(robot_type, control_mode)` pair when both are configured (new
+        # per-`(robot_type, control_mode)` aggregation route); else use
+        # `dataset_repo_id`. When all are `None` (default), the policy's
+        # `_resolve_dataset_index` single-head fallback handles things.
+        eval_robot_type = getattr(cfg.eval, "robot_type", None)
+        eval_control_mode = getattr(cfg.eval, "control_mode", None)
+        eval_dataset_repo_id = getattr(cfg.eval, "dataset_repo_id", None)
+        if eval_robot_type is not None and eval_control_mode is not None:
+            observation["robot_type"] = eval_robot_type
+            observation["control_mode"] = eval_control_mode
+        elif eval_dataset_repo_id is not None:
+            observation["dataset_repo_id"] = eval_dataset_repo_id
 
         with torch.inference_mode():
             action = policy.select_action(observation)
@@ -156,9 +201,18 @@ def rollout(
         assert action_numpy.ndim == 2, "Action dimensions should be (batch, action_dim)"
 
         # Apply the next action.
+        prev_done = done.copy()
         observation, reward, terminated, truncated, info = env.step(action_numpy)
         if render_callback is not None:
             render_callback(env)
+
+        # Capture each still-live env's raw camera frame. The last write for an env is the frame at
+        # the step it becomes done (its terminal/success state), since we stop updating once done.
+        if capture_last_frames and isinstance(observation, dict) and "pixels" in observation:
+            pixels = observation["pixels"]
+            for i in range(env.num_envs):
+                if not prev_done[i]:
+                    last_frames[i] = {k: np.asarray(v[i]).copy() for k, v in pixels.items()}
 
         # Once a success, always a success.
         if "is_success" in info:
@@ -188,6 +242,14 @@ def rollout(
     if return_observations:
         observation = preprocess_observation(observation, cfg=cfg)
         observation = add_envs_task(env, observation)
+        observation = add_eval_metadata(observation, cfg=cfg)
+        # Mirror the loop-body gate: only inject subgoals if the loop
+        # body ran at least once and called ``start_episode``. Guards
+        # against the theoretical zero-step rollout where the generator
+        # would otherwise raise ``RuntimeError("start_episode must be
+        # called first")`` from its ``__call__``.
+        if subgoal_episode_picked:
+            observation = add_subgoal_images(observation, subgoal_generator)
         all_observations.append(deepcopy(observation))
 
     # Stack the sequence along the first dimension so that we have (batch, sequence, *) tensors.
@@ -211,10 +273,75 @@ def rollout(
                 )
         ret["observation"] = stacked_observations
 
+    if capture_last_frames:
+        ret["last_frames"] = last_frames
+
     if hasattr(policy, "use_original_modules"):
         policy.use_original_modules()
 
     return ret
+
+
+def _resolve_eval_seed(cfg: TrainPipelineConfig) -> int | None:
+    """Master seed for the eval *simulations* (env scene generation).
+
+    ``cfg.eval.seed``, when set, takes precedence over the top-level ``cfg.seed``,
+    so the eval scene set can be pinned independently of the training/global seed.
+    Falls back to ``cfg.seed`` when ``cfg.eval.seed`` is None. Returns None only
+    when both are None — in which case the env seeds each worker by its slot index
+    (see ``RoboCasaEnv.reset``) rather than from a master seed.
+
+    Note this resolves *only* the env/scene seed threaded in as ``start_seed``; the
+    global ``set_seed`` (model init, dataset shuffling, policy sampling) always uses
+    the top-level ``cfg.seed`` and is intentionally left untouched.
+
+    Args:
+        cfg: The training/eval pipeline config carrying both ``cfg.seed`` (global)
+            and ``cfg.eval.seed`` (optional eval-simulation override).
+
+    Returns:
+        ``cfg.eval.seed`` if set, else ``cfg.seed``; ``None`` only if both are ``None``.
+    """
+    return cfg.eval.seed if cfg.eval.seed is not None else cfg.seed
+
+
+def _rank_seed_offset(*, process_index: int, decorrelate: bool, per_rank_span: int) -> int:
+    """Per-rank additive offset applied to every eval episode's seed.
+
+    Default (``decorrelate=False``) returns ``0``: every rank seeds its
+    environments identically, so the scene a given ``(task, episode)`` maps to is
+    independent of the world size / node count and the eval is reproducible whether
+    it ran on 1 GPU or 16.
+
+    When ``decorrelate=True`` each rank gets an orthogonal, non-overlapping block of
+    the integer seed line: rank ``r`` occupies ``[r * span, (r + 1) * span)`` where
+    ``span`` is the *exact* per-rank episode span (``n_batches * num_envs``). Because
+    the stride equals the span, the blocks tile the line with no gap or overlap — so
+    there is no magic constant and no collision regardless of how many episodes each
+    rank runs (unlike a fixed ``* 10000``, which silently collides once a rank
+    exceeds 10000 episodes). ``process_index`` must be the *global* rank (unique
+    across all nodes); the node-local ``local_process_index`` would alias rank 0 on
+    every node and is therefore wrong here.
+
+    Note the seeds within a block need not be "spread out": each integer is fed to
+    ``np.random.default_rng`` (which hashes it through a ``SeedSequence``), so even
+    adjacent seeds yield statistically independent scene streams.
+
+    Args:
+        process_index: This rank's *global* process index (``0..world_size-1``,
+            unique across nodes), used as the block index.
+        decorrelate: Whether ranks should evaluate distinct scenes. When False the
+            offset is always 0 (all ranks seed identically).
+        per_rank_span: The exact number of seeds one rank consumes
+            (``n_batches * num_envs``), used as the (collision-free) block stride.
+
+    Returns:
+        The additive seed offset for this rank: ``0`` when ``decorrelate`` is False,
+        else ``process_index * per_rank_span``.
+    """
+    if not decorrelate:
+        return 0
+    return process_index * per_rank_span
 
 
 def eval_policy(
@@ -227,6 +354,7 @@ def eval_policy(
     return_episode_data: bool = False,
     start_seed: int | None = None,
     grid_size: tuple[int, int] | None = None,
+    subgoal_generator: SubgoalImageGenerator | None = None,
 ) -> dict:
     """
     Args:
@@ -250,6 +378,17 @@ def eval_policy(
     start = time.time()
     policy.eval()
 
+    # Optional explicit sparse seed list (cfg.eval.seed_list, comma-separated): evaluate exactly these
+    # scene seeds instead of the contiguous range start_seed..start_seed+n_episodes-1. Used for
+    # goal-frame backfill (re-run only the scenes a prior checkpoint failed). When set it overrides
+    # n_episodes; the last batch is right-padded by repeating the final seed to fill env.num_envs
+    # (the duplicate re-runs the same deterministic scene, so captured frames just overwrite — harmless).
+    explicit_seed_list: list[int] | None = None
+    _sl = getattr(cfg.eval, "seed_list", None)
+    if _sl:
+        explicit_seed_list = [int(s) for s in str(_sl).split(",") if s.strip() != ""]
+        n_episodes = len(explicit_seed_list)
+
     # Determine how many batched rollouts we need to get n_episodes. Note that if n_episodes is not evenly
     # divisible by env.num_envs we end up discarding some data in the last batch.
     n_batches = n_episodes // env.num_envs + int((n_episodes % env.num_envs) != 0)
@@ -262,6 +401,16 @@ def eval_policy(
     all_done_indices = []
     threads = []  # for video saving threads
     n_episodes_rendered = 0  # for saving the correct number of videos
+
+    # Goal-frame harvesting: when cfg.eval.goal_frames_dir is set, save the final raw camera frames
+    # of each SUCCESSFUL episode (all cameras) plus a manifest row, keyed by the per-episode scene
+    # seed so the same scene can be matched across checkpoints. Memory-cheap (final frame only).
+    goal_frames_dir = getattr(cfg.eval, "goal_frames_dir", None)
+    capture_last_frames = goal_frames_dir is not None
+    goal_manifest_rows: list[dict] = []
+    if capture_last_frames:
+        goal_frames_dir = Path(goal_frames_dir)
+        goal_frames_dir.mkdir(parents=True, exist_ok=True)
 
     # Callback for visualization.
     def render_frame(env: gym.vector.VectorEnv):
@@ -290,12 +439,26 @@ def eval_policy(
         if max_episodes_rendered > 0:
             ep_frames: list[np.ndarray] = []
 
-        if start_seed is None:
+        if explicit_seed_list is not None:
+            # Sparse-seed mode: take this batch's slice of the explicit list, right-padding the
+            # final short batch by repeating the last seed to fill env.num_envs.
+            batch_seeds = explicit_seed_list[batch_ix * env.num_envs : (batch_ix + 1) * env.num_envs]
+            while 0 < len(batch_seeds) < env.num_envs:
+                batch_seeds.append(batch_seeds[-1])
+            seeds = batch_seeds
+        elif start_seed is None:
             seeds = None
         else:
-            # HACK: to get different seeds per accelerator process when using distributed eval.
+            # By default all ranks seed identically (offset 0), so the eval is
+            # reproducible across world sizes. Only when `eval.decorrelate_rank_seeds`
+            # is set does each rank take an orthogonal, non-overlapping slice of the
+            # seed line so a task replicated across ranks covers distinct scenes.
             acc = get_proc_accelerator()
-            acc_offset = acc.process_index * 10000 if acc else 0
+            acc_offset = _rank_seed_offset(
+                process_index=acc.process_index if acc else 0,
+                decorrelate=cfg.eval.decorrelate_rank_seeds,
+                per_rank_span=n_batches * env.num_envs,
+            )
             seeds = range(
                 start_seed + acc_offset + (batch_ix * env.num_envs),
                 start_seed + acc_offset + ((batch_ix + 1) * env.num_envs),
@@ -307,6 +470,8 @@ def eval_policy(
             seeds=list(seeds) if seeds else None,
             return_observations=return_episode_data,
             render_callback=render_frame if max_episodes_rendered > 0 else None,
+            subgoal_generator=subgoal_generator,
+            capture_last_frames=capture_last_frames,
         )
         # Figure out where in each rollout sequence the first done condition was encountered (results after
         # this won't be included).
@@ -356,6 +521,35 @@ def eval_policy(
         else:
             all_seeds.append(None)
 
+        # Goal-frame harvest: save the final raw camera frames of each SUCCESSFUL episode, keyed by
+        # the per-episode scene seed (stable across checkpoints under a pinned eval.seed), so a
+        # failed scene can later be backfilled from another checkpoint that solves the same scene.
+        if capture_last_frames and seeds is not None:
+            batch_last_frames = rollout_data.get("last_frames")
+            task_name = str(getattr(cfg.env, "task", "unknown"))
+            decoder = "discrete" if getattr(cfg.policy, "eval_use_discrete_actions", False) else "flow"
+            acc = get_proc_accelerator()
+            rank = acc.process_index if acc is not None else 0
+            # Only the real episodes of this batch — exclude the right-pad / overshoot seeds (metrics
+            # use [:n_episodes]); harvesting padded duplicates would append duplicate manifest rows.
+            n_real = max(0, min(env.num_envs, n_episodes - batch_ix * env.num_envs))
+            for b in range(n_real):
+                seed = seeds[b]
+                if (
+                    not bool(batch_successes[b].item())
+                    or batch_last_frames is None
+                    or batch_last_frames[b] is None
+                ):
+                    continue
+                # Rank-suffix the PNG filename so concurrent ranks (which evaluate the SAME seeds when
+                # decorrelate_rank_seeds is off) never write the same path and tear each other's file.
+                row = {"task": task_name, "seed": int(seed), "decoder": decoder, "success": 1}
+                for cam_key, frame in sorted(batch_last_frames[b].items()):
+                    fname = f"{task_name}__seed{int(seed)}__{decoder}__{cam_key}__rank{rank}.png"
+                    imageio.imwrite(goal_frames_dir / fname, np.asarray(frame).astype(np.uint8))
+                    row[cam_key] = fname
+                goal_manifest_rows.append(row)
+
         # Maybe render video for visualization.
         if max_episodes_rendered > 0 and len(ep_frames) > 0:
             batch_stacked_frames = np.stack(ep_frames, axis=1)  # (b, t, *)
@@ -403,8 +597,15 @@ def eval_policy(
                 fps=env.unwrapped.metadata["render_fps"],
                 highlight_duration=2.0,
                 grid_size=grid_size,
+                crf=getattr(cfg.eval, "video_crf", 30),
+                preset=getattr(cfg.eval, "video_preset", "veryfast"),
+                frame_stride=getattr(cfg.eval, "video_frame_stride", 2),
             )
             logging.info(f"Grid summary video created: {grid_summary_path}")
+            # Only the grid summary is uploaded to wandb; the per-episode clips
+            # are pure local disk. Remove them once the grid is built (kept on a
+            # failed build for debugging, since this runs inside the try).
+            _cleanup_episode_clips(video_paths, getattr(cfg.eval, "keep_per_episode_videos", False))
         except Exception as e:
             logging.error(f"Failed to create grid summary video: {e}")
 
@@ -443,7 +644,48 @@ def eval_policy(
         info["episodes"] = episode_data
 
     if max_episodes_rendered > 0:
-        info["video_paths"] = video_paths
+        # Reflect on-disk reality: _cleanup_episode_clips may have removed the
+        # per-episode clips, so only record paths that still exist (this dict is
+        # serialized to eval_info.json, which external consumers may read).
+        info["video_paths"] = [p for p in video_paths if Path(p).exists()]
+
+    # Write a single goal-frame manifest CSV (one row per successful episode), so a downstream
+    # aggregator can pick the best successful frame-set per (task, seed) across checkpoints.
+    # eval_policy runs on EVERY rank, so gather each rank's rows and let exactly one writer (rank 0)
+    # emit manifest.csv — concurrent appends from all ranks would interleave/duplicate rows and race
+    # on the header. gather_object is a collective; `capture_last_frames` is config-derived and
+    # identical on every rank, so all ranks reach it together.
+    if capture_last_frames:
+        acc = get_proc_accelerator()
+        if acc is not None and acc.num_processes > 1:
+            gathered_rows: list[dict] = []
+            for rank_rows in gather_object([goal_manifest_rows]):
+                gathered_rows.extend(rank_rows)
+        else:
+            gathered_rows = goal_manifest_rows
+        if (acc is None or acc.is_main_process) and gathered_rows:
+            # Dedup by (task, seed, decoder): when ranks share seeds (decorrelate_rank_seeds off) the
+            # same scene is harvested once per rank; keep the first (its rank-suffixed PNG exists).
+            seen: set[tuple] = set()
+            rows: list[dict] = []
+            for r in gathered_rows:
+                key = (r["task"], r["seed"], r["decoder"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                rows.append(r)
+            # Size fieldnames to the cameras actually harvested (not a fixed camera0/1/2) so configs
+            # with >3 cameras don't silently drop columns under extrasaction="ignore".
+            cam_cols = sorted({k for r in rows for k in r if k.startswith("camera")})
+            fieldnames = ["task", "seed", "decoder", "success", *cam_cols]
+            manifest_path = goal_frames_dir / "manifest.csv"
+            write_header = not manifest_path.exists()
+            with open(manifest_path, "a", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+                if write_header:
+                    writer.writeheader()
+                writer.writerows(rows)
+            info["goal_frames_saved"] = len(rows)
 
     return info
 
@@ -455,8 +697,16 @@ def create_grid_summary_video(
     fps: float,
     highlight_duration: float = 1.0,
     grid_size: tuple[int, int] | None = None,
+    crf: int = 30,
+    preset: str = "veryfast",
+    frame_stride: int = 1,
 ) -> None:
     """Create a grid summary video from individual episode videos.
+
+    The output is encoded with H.264 (libx264) at the given constant-rate-factor
+    and ``yuv420p`` pixel format so it stays small and plays back in the wandb /
+    browser HTML5 player. ``frame_stride`` keeps only every k-th composed frame,
+    which shrinks the upload ~linearly (and speeds playback up k x).
 
     Args:
         video_paths: List of paths to individual video files
@@ -465,6 +715,10 @@ def create_grid_summary_video(
         fps: Frames per second for the output video
         highlight_duration: Duration in seconds to show the highlighting at the end
         grid_size: Tuple of (rows, cols) for the grid. If None, will be auto-calculated as square grid.
+        crf: H.264 constant-rate-factor (higher = smaller / lower quality, 0-51).
+        preset: x264 encode preset (ultrafast..veryslow); encode-speed vs ratio.
+        frame_stride: Keep only every k-th composed frame (k>=1). The held
+            highlight tail is unaffected.
     """
     if len(video_paths) != len(success_statuses):
         raise ValueError(
@@ -487,81 +741,209 @@ def create_grid_summary_video(
             f"Too many videos ({len(video_paths)}) for grid size {grid_size} (max {expected_videos})"
         )
 
-    # Load all videos
-    videos = []
-    max_frames = 0
-    for video_path in video_paths:
-        if not Path(video_path).exists():
+    # Stream the tiling instead of pre-loading every clip. Each episode video is
+    # advanced one frame at a time and written straight to the output, so peak
+    # memory is one frame per clip plus the grid — not every decoded clip at once.
+    # With multi-camera (wide) frames and high episode counts the old load-all
+    # approach scaled as episodes × n_cams × width × frames and could OOM rank-0.
+    valid_paths: list[str] = []
+    valid_successes: list[bool] = []
+    for video_path, success in zip(video_paths, success_statuses, strict=True):
+        if Path(video_path).exists():
+            valid_paths.append(video_path)
+            valid_successes.append(success)
+        else:
             logging.warning(f"Video file not found: {video_path}")
-            continue
-        video = imageio.mimread(video_path)
-        videos.append(video)
-        max_frames = max(max_frames, len(video))
 
-    if not videos:
+    if not valid_paths:
         logging.error("No valid videos found to create grid summary")
         return
 
-    # Get dimensions from first video
-    frame_height, frame_width = videos[0][0].shape[:2]
+    # Tile dimensions from the first clip's first frame (one-frame decode).
+    probe = imageio.get_reader(valid_paths[0])
+    try:
+        frame_height, frame_width = probe.get_data(0).shape[:2]
+    finally:
+        probe.close()
     grid_width = frame_width * grid_cols
     grid_height = frame_height * grid_rows
 
-    # Create grid frames
-    grid_frames = []
+    def _place(grid: np.ndarray, idx: int, frame) -> None:
+        # Frames may be RGBA or grayscale on rare backends; only tile RGB.
+        if frame is None or frame.ndim != 3 or frame.shape[2] != 3:
+            return
+        row, col = idx // grid_cols, idx % grid_cols
+        y, x = row * frame_height, col * frame_width
+        grid[y : y + frame_height, x : x + frame_width] = frame
 
-    for frame_idx in range(max_frames):
-        # Create empty grid frame
-        grid_frame = np.zeros((grid_height, grid_width, 3), dtype=np.uint8)
+    # Open readers/writer inside the try so a mid-way get_reader failure still
+    # closes whatever was already opened (no leaked file handles).
+    readers: list = []
+    writer = None
+    end = object()  # sentinel: next(stream, end) avoids the inf-length list() pitfall
+    last_grid = None
+    try:
+        for path in valid_paths:
+            readers.append(imageio.get_reader(path))
+        frame_streams = [reader.iter_data() for reader in readers]
+        # Hold each clip's last frame so a clip that ends early keeps showing its
+        # final state (matches the previous behaviour) rather than going blank.
+        last_frames: list = [None] * len(readers)
+        exhausted = [False] * len(readers)
+        # Explicit, storage-lean H.264 params: imageio's default writer exposes
+        # no size knob (quality=5 -> -qscale:v), and only this grid is uploaded to
+        # wandb. quality=None suppresses -qscale so -crf governs the rate; yuv420p
+        # keeps the file playable in the wandb / browser HTML5 player.
+        writer = imageio.get_writer(
+            output_path,
+            fps=fps,
+            codec="libx264",
+            quality=None,
+            pixelformat="yuv420p",
+            macro_block_size=16,
+            output_params=["-crf", str(crf), "-preset", preset],
+        )
+        # One iteration per source timestep; stop once every clip is exhausted.
+        # ``out_idx`` counts timesteps so frame_stride writes only every k-th
+        # composed frame; the grid is still rebuilt each step so ``last_grid``
+        # (used for the highlight tail) reflects the true final frame.
+        out_idx = 0
+        while True:
+            advanced = False
+            for i, stream in enumerate(frame_streams):
+                if exhausted[i]:
+                    continue
+                frame = next(stream, end)
+                if frame is end:
+                    exhausted[i] = True
+                else:
+                    last_frames[i] = frame
+                    advanced = True
+            if not advanced:
+                break
+            grid_frame = np.zeros((grid_height, grid_width, 3), dtype=np.uint8)
+            for i, frame in enumerate(last_frames):
+                _place(grid_frame, i, frame)
+            if out_idx % frame_stride == 0:
+                writer.append_data(grid_frame)
+            last_grid = grid_frame
+            out_idx += 1
 
-        # Fill grid with video frames
-        for i, video in enumerate(videos):
-            row = i // grid_cols
-            col = i % grid_cols
+        # Hold the final frame with a green/red success border per tile.
+        if last_grid is not None:
+            highlighted_frame = last_grid.copy()
+            for i, success in enumerate(valid_successes):
+                row, col = i // grid_cols, i % grid_cols
+                y, x = row * frame_height, col * frame_width
+                color = np.array([0, 255, 0]) if success else np.array([255, 0, 0])  # green / red
+                overlay = np.full((frame_height, frame_width, 3), color, dtype=np.uint8)
+                highlighted_frame[y : y + frame_height, x : x + frame_width] = (
+                    0.5 * highlighted_frame[y : y + frame_height, x : x + frame_width] + 0.5 * overlay
+                ).astype(np.uint8)
+            for _ in range(int(highlight_duration * fps)):
+                writer.append_data(highlighted_frame)
+    finally:
+        if writer is not None:
+            writer.close()
+        for reader in readers:
+            reader.close()
 
-            # Use last frame if video is shorter
-            frame_to_use = min(frame_idx, len(video) - 1)
-            frame = video[frame_to_use]
-
-            # Ensure frame is RGB
-            if len(frame.shape) == 3 and frame.shape[2] == 3:
-                y_start = row * frame_height
-                y_end = y_start + frame_height
-                x_start = col * frame_width
-                x_end = x_start + frame_width
-                grid_frame[y_start:y_end, x_start:x_end] = frame
-
-        grid_frames.append(grid_frame)
-
-    # Add highlighting frames at the end
-    highlight_frames = int(highlight_duration * fps)
-    for _ in range(highlight_frames):
-        # Create highlighted version of the last frame
-        highlighted_frame = grid_frame.copy()
-
-        for i, success in enumerate(success_statuses):
-            row = i // grid_cols
-            col = i % grid_cols
-
-            y_start = row * frame_height
-            y_end = y_start + frame_height
-            x_start = col * frame_width
-            x_end = x_start + frame_width
-
-            # Create colored overlay
-            color = np.array([0, 255, 0]) if success else np.array([255, 0, 0])  # Green or Red
-            overlay = np.full((frame_height, frame_width, 3), color, dtype=np.uint8)
-
-            # Blend with original frame (50% opacity)
-            highlighted_frame[y_start:y_end, x_start:x_end] = (
-                0.5 * highlighted_frame[y_start:y_end, x_start:x_end] + 0.5 * overlay
-            ).astype(np.uint8)
-
-        grid_frames.append(highlighted_frame)
-
-    # Save the grid video
-    imageio.mimsave(output_path, grid_frames, fps=fps)
     logging.info(f"Grid summary video saved to: {output_path}")
+
+
+def _cleanup_episode_clips(video_paths: list[str], keep: bool) -> None:
+    """Delete the per-episode eval clips once the grid summary is built.
+
+    Only ``grid_summary.mp4`` is uploaded to wandb; the per-episode
+    ``eval_episode_*.mp4`` clips are local-only and are the bulk of eval disk
+    usage. ``keep=True`` retains them for per-episode inspection. Each unlink is
+    guarded so a partial cleanup never aborts eval.
+
+    Args:
+        video_paths: Paths to the per-episode clips that fed the grid summary.
+        keep: If True, keep the clips (no-op).
+    """
+    if keep:
+        return
+    for clip_path in video_paths:
+        try:
+            Path(clip_path).unlink(missing_ok=True)
+        except OSError as e:
+            logging.warning(f"Failed to remove eval clip {clip_path}: {e}")
+
+
+def make_subgoal_generator(cfg: TrainPipelineConfig) -> SubgoalImageGenerator | None:
+    """Construct the eval-time subgoal generator from `cfg.env`.
+
+    Dispatch:
+        - LIBERO env with ``cfg.env.subgoal_source`` set ->
+          :class:`LiberoLastFrameSubgoalGenerator` (language-matched random
+          episode last frame).
+        - RoboCasa env with ``cfg.env.subgoal_frames_dirs`` set ->
+          :class:`RoboCasaGoalFrameSubgoalGenerator` (scene-seed-keyed harvested
+          success frame; feeds the goal frame of the exact scene when available).
+        - otherwise ``None`` — the policy's missing-key default in
+          ``prepare_subgoal_images`` (zero subgoals, ``mask=False``) takes over.
+
+    For LIBERO, threads ``cfg.seed`` into the generator's per-instance RNG so the
+    per-rollout episode picks are reproducible across runs, and logs the
+    resolved dataset revision so a silent drift between ``CODEBASE_VERSION`` and
+    the source repo is visible in the eval log.
+    """
+    if isinstance(cfg.env, LiberoEnv) and cfg.env.subgoal_source is not None:
+        generator = LiberoLastFrameSubgoalGenerator(
+            repo_id=cfg.env.subgoal_source,
+            resolution=tuple(cfg.resolution),
+            num_cams=cfg.num_cams,
+            seed=cfg.seed,
+        )
+        logging.info(
+            f"[subgoal] Loaded LiberoLastFrameSubgoalGenerator from {cfg.env.subgoal_source!r} "
+            f"(revision={generator.meta.revision!r}, resolution={cfg.resolution}, "
+            f"num_cams={cfg.num_cams}, seed={cfg.seed!r})."
+        )
+        return generator
+
+    if isinstance(cfg.env, RoboCasaEnv) and getattr(cfg.env, "subgoal_frames_dirs", None) is not None:
+        dirs = [d.strip() for d in str(cfg.env.subgoal_frames_dirs).split(",") if d.strip()]
+        generator = RoboCasaGoalFrameSubgoalGenerator(
+            manifest_dirs=dirs,
+            task=str(cfg.env.task),
+            resolution=tuple(cfg.resolution),
+            num_cams=cfg.num_cams,
+        )
+        logging.info(
+            f"[subgoal] Loaded RoboCasaGoalFrameSubgoalGenerator for task={cfg.env.task!r} from "
+            f"{len(dirs)} dir(s): indexed {generator.num_scenes} scene seed(s), cameras "
+            f"{generator.camera_indices} (resolution={cfg.resolution}, num_cams={cfg.num_cams})."
+        )
+        return generator
+
+    return None
+
+
+def _eval_uses_sharded_params(accelerator: Accelerator) -> bool:
+    """Whether params are sharded across ranks (FSDP or DeepSpeed ZeRO-3).
+
+    The per-rank-independent sim-eval rollout fires no cross-rank collective of
+    its own, but under parameter sharding the policy forward all-gathers params
+    per layer; paired with a per-rank-divergent decode loop (the variable-length
+    AR discrete-action path) the ranks issue a different number of all-gathers
+    and hang at NCCL. Mirrors the in-training guard in ``train.py``.
+
+    Args:
+        accelerator: The active accelerate ``Accelerator``.
+
+    Returns:
+        bool: ``True`` under FSDP or DeepSpeed ZeRO-3, ``False`` otherwise.
+    """
+    if accelerator.distributed_type == DistributedType.FSDP:
+        return True
+    if accelerator.distributed_type == DistributedType.DEEPSPEED:
+        plugin = getattr(accelerator, "deepspeed_plugin", None)
+        ds_config = getattr(getattr(plugin, "hf_ds_config", None), "config", None) or {}
+        return int(ds_config.get("zero_optimization", {}).get("stage", 0)) >= 3
+    return False
 
 
 @parser.wrap()
@@ -576,6 +958,17 @@ def eval_main(cfg: TrainPipelineConfig):
     torch.backends.cuda.matmul.allow_tf32 = True
     set_seed(cfg.seed)
 
+    # The AR discrete-action eval decode loop runs a per-rank-variable number of
+    # backbone forwards; under parameter sharding the per-layer all-gathers desync
+    # across ranks and hang at NCCL. Fail fast (mirrors the in-training guard).
+    if getattr(cfg.policy, "eval_use_discrete_actions", False) and _eval_uses_sharded_params(accelerator):
+        raise ValueError(
+            "AR discrete-action eval (policy.eval_use_discrete_actions=True) is not supported under "
+            "parameter sharding (FSDP / DeepSpeed ZeRO-3): the per-rank variable-length AR decode fires "
+            "a different number of sharded-param all-gathers per rank and hangs at NCCL. Run eval with "
+            "replicated params (single GPU / DDP / ZeRO-1/2)."
+        )
+
     details = f"{cfg.env.type}-{cfg.env.task}-{cfg.eval.n_episodes}"
     now = f"{dt.datetime.now():%Y%m%d-%H%M%S}"
     eval_output_dir = Path(cfg.output_dir) / "post-training-eval" / f"{details}-{now}"
@@ -584,6 +977,8 @@ def eval_main(cfg: TrainPipelineConfig):
 
     logging.info("Making environment.")
     envs = make_envs(cfg.env, cfg, n_envs=cfg.eval.batch_size, use_async_envs=cfg.eval.use_async_envs)
+
+    subgoal_generator = make_subgoal_generator(cfg)
 
     logging.info("Making policy.")
 
@@ -600,11 +995,13 @@ def eval_main(cfg: TrainPipelineConfig):
             policy=policy,
             n_episodes=cfg.eval.n_episodes,
             cfg=cfg,
-            max_episodes_rendered=10,
+            max_episodes_rendered=cfg.eval.max_episodes_rendered,
+            grid_size=cfg.eval.grid_size,
             videos_dir=eval_output_dir / "videos",
-            start_seed=cfg.seed,
+            start_seed=_resolve_eval_seed(cfg),
             max_parallel_tasks=cfg.env.max_parallel_tasks,
             return_episode_data=bool(cfg.eval.recording_root),
+            subgoal_generator=subgoal_generator,
         )
 
         acc_print("Local Eval Info", eval_info)
@@ -648,6 +1045,8 @@ def eval_one(
     videos_dir: Path | None,
     return_episode_data: bool,
     start_seed: int | None,
+    grid_size: tuple[int, int] | None = None,
+    subgoal_generator: SubgoalImageGenerator | None = None,
 ) -> tuple[TaskMetrics, dict]:
     """Evaluates one task_id of one suite using the provided vec env."""
 
@@ -662,6 +1061,8 @@ def eval_one(
         videos_dir=task_videos_dir,
         return_episode_data=return_episode_data,
         start_seed=start_seed,
+        grid_size=grid_size,
+        subgoal_generator=subgoal_generator,
     )
 
     per_episode = task_result["per_episode"]
@@ -685,6 +1086,8 @@ def run_one(
     videos_dir: Path | None,
     return_episode_data: bool,
     start_seed: int | None,
+    grid_size: tuple[int, int] | None = None,
+    subgoal_generator: SubgoalImageGenerator | None = None,
 ) -> tuple[str, int, TaskMetrics, dict]:
     """
     Run eval_one for a single (task_group, task_id, env).
@@ -710,6 +1113,8 @@ def run_one(
         videos_dir=task_videos_dir,
         return_episode_data=return_episode_data,
         start_seed=start_seed,
+        grid_size=grid_size,
+        subgoal_generator=subgoal_generator,
     )
     # ensure we always provide video_paths key to simplify accumulation
     if max_episodes_rendered > 0:
@@ -735,7 +1140,9 @@ def eval_policy_all(
     videos_dir: Path | None = None,
     return_episode_data: bool = False,
     start_seed: int | None = None,
+    grid_size: tuple[int, int] | None = None,
     max_parallel_tasks: int = 1,
+    subgoal_generator: SubgoalImageGenerator | None = None,
 ) -> dict:
     """
     Evaluate a nested `envs` dict: {task_group: {task_id: vec_env}}.
@@ -743,8 +1150,23 @@ def eval_policy_all(
     accumulates per-group and overall statistics, and returns the same aggregate metrics
     schema as the single-env evaluator (avg_sum_reward / avg_max_reward / pc_success / timings)
     plus per-task infos.
+
+    ``max_episodes_rendered`` (how many rollouts to render into each task's grid
+    summary) and ``grid_size`` (its ``(rows, cols)`` layout, ``None`` = auto square)
+    are forwarded unchanged to ``eval_policy`` for every task.
     """
     start_t = time.time()
+
+    # `recording_root` records rollouts through the LIBERO-specific dataset recorder
+    # (``libero_dataset_recorder``, with a hardcoded ``LIBERO_TASKS`` list), so it only
+    # makes sense for a LIBERO env. Fail fast for any other env rather than silently
+    # mislabeling the recorded dataset — until an env-aware rollout recorder exists.
+    if cfg.eval.recording_root is not None and not isinstance(cfg.env, LiberoEnv):
+        raise NotImplementedError(
+            f"eval.recording_root is only supported for the LIBERO env (it uses the LIBERO "
+            f"dataset recorder), but env.type={cfg.env.type!r}. Unset recording_root, or add "
+            f"an env-aware rollout recorder."
+        )
 
     # Flatten envs into list of (task_group, task_id, env)
     tasks = [(tg, tid, vec) for tg, group in envs.items() for tid, vec in group.items()]
@@ -788,6 +1210,8 @@ def eval_policy_all(
         videos_dir=videos_dir,
         return_episode_data=return_episode_data,
         start_seed=start_seed,
+        grid_size=grid_size,
+        subgoal_generator=subgoal_generator,
     )
 
     task_results = []
@@ -884,6 +1308,30 @@ def consolidate_eval_info(eval_infos: list[dict]) -> dict:
         "per_group": per_groups,
         "overall": overall,
     }
+
+
+def collect_grid_summary_videos(videos_dir: Path) -> list[tuple[str, str]]:
+    """Find per-task grid_summary.mp4 files under ``videos_dir`` for wandb logging.
+
+    Returns sorted ``(task_name, path)`` pairs, where ``task_name`` is the
+    per-task subdir name (``{task_group}_{task_id}_rank{N}``) with any trailing
+    ``_rank{N}`` stripped, so wandb keys stay stable across GPU-count changes.
+    Individual ``eval_episode_*.mp4`` clips are intentionally excluded.
+
+    Assumes each ``(task_group, task_id)`` is evaluated on exactly one rank, which
+    the disjoint round-robin task sharding guarantees (``idx % num_processes ==
+    process_index`` in ``envs/configs.py``). Under that assumption the stripped
+    key is unique; if the same task were ever evaluated on multiple ranks, the
+    keys would collide and the later video would overwrite the earlier one at the
+    same step.
+    """
+    if not videos_dir.exists():
+        return []
+    results = [
+        (re.sub(r"_rank\d+$", "", grid_path.parent.name), str(grid_path))
+        for grid_path in videos_dir.rglob("grid_summary.mp4")
+    ]
+    return sorted(results)
 
 
 def main():

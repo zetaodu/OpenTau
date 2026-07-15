@@ -1,6 +1,10 @@
-import torch
-import pytest
+import json
+from pathlib import Path
 
+import pytest
+import torch
+
+from opentau.policies.pi05 import modeling_pi05
 from opentau.policies.pi05.configuration_pi05 import PI05Config
 from opentau.policies.pi05.modeling_pi05 import (
     _apply_action_representation,
@@ -13,6 +17,7 @@ from opentau.policies.pi05.modeling_pi05 import (
     _maybe_constant_image,
     _response_ce_output_slice,
 )
+from opentau.policies.utils import PerSampleLoss
 
 
 def test_fast_action_ce_weight_defaults_to_action_plus_response_ce():
@@ -39,10 +44,39 @@ def test_fast_action_ce_weight_zero_keeps_only_response_ce():
     assert ce_loss.item() == 2.0
 
 
+def test_zero_fast_action_weight_drops_discrete_tokens_from_per_sample_ce():
+    combine = getattr(modeling_pi05, "_combine_pi05_ce_per_sample", None)
+    assert combine is not None
+    cfg = PI05Config(fast_action_ce_weight=0.0)
+    discrete = PerSampleLoss(sum=torch.tensor([6.0]), count=torch.tensor([3.0]))
+    response = PerSampleLoss(sum=torch.tensor([4.0]), count=torch.tensor([2.0]))
+
+    combined = combine(cfg, discrete, response, batch_size=1, device=torch.device("cpu"))
+
+    torch.testing.assert_close(combined.sum, torch.tensor([4.0]))
+    torch.testing.assert_close(combined.count, torch.tensor([2.0]))
+
+
 def test_embedding_alignment_weight_defaults_to_zero():
     cfg = PI05Config()
 
     assert cfg.embedding_alignment_weight == 0.0
+
+
+def test_embedding_alignment_source_defaults_to_unique_dataset_tag():
+    cfg = PI05Config()
+
+    assert cfg.embedding_alignment_source_key == "dataset_repo_id"
+
+
+def test_response_alignment_config_uses_unique_dataset_tag():
+    config_path = (
+        Path(__file__).parents[2]
+        / "configs/ph2d/train_ph2d_pick_cube_manual_subtask_20ep_response_align_pi05.json"
+    )
+    config = json.loads(config_path.read_text())
+
+    assert config["policy"]["embedding_alignment_source_key"] == "dataset_repo_id"
 
 
 def test_embedding_alignment_loss_matches_same_response_across_sources():

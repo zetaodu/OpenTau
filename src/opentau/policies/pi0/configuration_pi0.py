@@ -43,8 +43,11 @@ class PI0Config(PreTrainedConfig):
 
     Args:
         n_obs_steps: Number of observation steps to use. Defaults to 1.
-        chunk_size: Size of the action chunk. The upper bound for n_action_steps. Defaults to 50.
-        n_action_steps: Number of action steps to predict. Defaults to 50.
+        chunk_size: Trained action-chunk length, i.e. the prediction horizon the model
+            always decodes at inference. Upper bound for n_action_steps. Defaults to 50.
+        n_action_steps: Inference execution horizon -- how many actions from each
+            predicted chunk are executed before the policy re-queries with fresh
+            observations. Must be <= chunk_size. Defaults to 50.
         safety_buffer: Safety buffer size. Defaults to 0.
         normalization_mapping: Mapping of feature names to normalization modes.
             Defaults to identity for visual features and mean-std for state and action.
@@ -63,7 +66,10 @@ class PI0Config(PreTrainedConfig):
             "use" uses values from dataset, "ignore" disables conditioning,
             "on" sets advantage to True (for expert demos). Defaults to "use".
         use_cache: Whether to use KV cache during inference. Defaults to True.
-        attention_implementation: Attention implementation to use ("eager" or "fa2"). Defaults to "eager".
+        attention_implementation: Attention implementation to use ("eager", "sdpa", or "fa2").
+            Defaults to "eager". "sdpa" dispatches to ``torch.nn.functional.scaled_dot_product_attention``
+            and is typically 2-3x faster on A100 + bf16 (FlashAttention-2 backend). "fa2" is accepted
+            for backward compatibility but logs a warning and falls back to "eager".
         freeze_vision_encoder: Whether to freeze the vision encoder during fine-tuning. Defaults to True.
         train_expert_only: Whether to train only the expert module. Defaults to False.
         train_state_proj: Whether to train the state projection layer. Defaults to True.
@@ -124,12 +130,23 @@ class PI0Config(PreTrainedConfig):
 
     # Attention utils
     use_cache: bool = True
-    attention_implementation: str = "eager"  # or fa2
+    attention_implementation: str = "eager"  # or "sdpa" / "fa2"
 
     # Finetuning settings
     freeze_vision_encoder: bool = True
     train_expert_only: bool = False
     train_state_proj: bool = True
+
+    # Wrap each transformer-layer forward in torch.utils.checkpoint to trade
+    # ~25-33%% same-batch compute for ~30-40 GB of activation memory per rank,
+    # typically netting +10-25%% throughput once the freed memory is spent on
+    # a larger per-rank batch. Only supported with distributed_type=MULTI_GPU
+    # (DDP), NO (single process), or DeepSpeed ZeRO-1/2 — src/opentau/scripts/
+    # train.py raises if the accelerator's distributed_type is anything else
+    # (ZeRO-3, FSDP) because pi0's custom per-layer forward does not wire up
+    # the backend-specific activation-checkpointing hooks those strategies
+    # require. Defaults to False (no ckpt, lowest risk).
+    gradient_checkpointing: bool = False
 
     # Training presets
     optimizer_lr: float = 2.5e-5
@@ -161,6 +178,23 @@ class PI0Config(PreTrainedConfig):
         if self.n_obs_steps != 1:
             raise ValueError(
                 f"Multiple observation steps not handled yet. Got `nobs_steps={self.n_obs_steps}`"
+            )
+
+        if self.attention_implementation == "flash_cuda":
+            raise ValueError(
+                "attention_implementation='flash_cuda' is only supported by pi07_paligemma, "
+                "which builds the per-token block-ids the kernel requires. This policy does "
+                "not build them, so the kernel would hard-error at the first forward. "
+                "Use 'eager' or 'sdpa' instead."
+            )
+
+        if self.n_action_steps < self.chunk_size and self.safety_buffer != 0:
+            raise ValueError(
+                "A shortened execution horizon (n_action_steps < chunk_size) is not yet "
+                "supported together with a non-zero safety_buffer; they would entangle the "
+                "action-queue refill logic. Got "
+                f"n_action_steps={self.n_action_steps}, chunk_size={self.chunk_size}, "
+                f"safety_buffer={self.safety_buffer}."
             )
 
     def validate_features(self) -> None:

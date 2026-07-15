@@ -25,18 +25,20 @@ from collections import deque
 
 import torch
 import torch.nn.functional as F  # noqa: N812
-from einops import rearrange
+from einops import rearrange, reduce
 from torch import Tensor, nn
 from transformers import AutoTokenizer
 
 from opentau.policies.normalize import Normalize, Unnormalize
+from opentau.policies.normalize import resolve_num_datasets as _num_datasets
 from opentau.policies.pi0.configuration_pi0 import PI0Config
 from opentau.policies.pi0.paligemma_with_expert import (
     PaliGemmaWithExpertConfig,
     PaliGemmaWithExpertModel,
 )
 from opentau.policies.pretrained import PreTrainedPolicy
-from opentau.policies.utils import log_model_loading_keys
+from opentau.policies.utils import PerSampleLoss, log_model_loading_keys, make_action_dim_mask
+from opentau.utils.accelerate_utils import get_proc_accelerator
 from opentau.utils.utils import get_safe_dtype
 
 
@@ -164,25 +166,48 @@ class PI0Policy(PreTrainedPolicy):
     def __init__(
         self,
         config: PI0Config,
-        dataset_stats: dict[str, dict[str, Tensor]] | None = None,
+        per_dataset_stats: list[dict[str, dict[str, Tensor]]] | None = None,
+        dataset_names: list[str] | None = None,
     ):
         """Initializes the PI0Policy.
 
         Args:
             config: Policy configuration class instance.
-            dataset_stats: Dataset statistics to be used for normalization. If not passed here, it is expected
-                that they will be passed with a call to `load_state_dict` before the policy is used.
+            per_dataset_stats: Ordered list of per-dataset stat dicts used to
+                fill the stacked Normalize/Unnormalize buffers. May be None
+                when constructing for a checkpoint load — in that case
+                ``config.dataset_names`` is consulted for the leading dim.
+            dataset_names: Ordered list parallel to ``per_dataset_stats``.
         """
 
         super().__init__(config)
         config.validate_features()
         self.config = config
-        self.normalize_inputs = Normalize(config.input_features, config.normalization_mapping, dataset_stats)
+        # Number of datasets the stacked buffers must accommodate. Falls back
+        # to `config.dataset_names` for checkpoint-load construction (no
+        # stats passed but the config remembers the trained-on dataset list)
+        # and to 1 as the legacy single-dataset default.
+        num_datasets = _num_datasets(per_dataset_stats, dataset_names, config)
+        self.normalize_inputs = Normalize(
+            config.input_features,
+            config.normalization_mapping,
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
+        )
         self.normalize_targets = Normalize(
-            config.output_features, config.normalization_mapping, dataset_stats
+            config.output_features,
+            config.normalization_mapping,
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
         )
         self.unnormalize_outputs = Unnormalize(
-            config.output_features, config.normalization_mapping, dataset_stats
+            config.output_features,
+            config.normalization_mapping,
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
         )
 
         self.language_tokenizer = AutoTokenizer.from_pretrained("/data/TensorAuto_pi05_base/paligemma-3b-pt-224")
@@ -298,11 +323,40 @@ class PI0Policy(PreTrainedPolicy):
         # Apply tiling of linear input weights if needed
         model._tile_linear_input_weight(transformed_state_dict)
 
-        # Load the transformed state dict
-        msg = model.load_state_dict(transformed_state_dict, strict=strict)
+        # Promote legacy single-dataset Normalize/Unnormalize buffers from
+        # `(*feat_shape,)` to the new `(1, *feat_shape)` stacked layout so
+        # pre-PR checkpoints (including everything under TensorAuto/*) still
+        # load via `model.load_state_dict(..., strict=True)`.
+        model._promote_legacy_norm_buffers_in_state_dict(transformed_state_dict)
 
-        # Log message
-        log_model_loading_keys(msg.missing_keys, msg.unexpected_keys)
+        # Strip saved normalize/unnormalize buffers when the user opted in
+        # via config.skip_normalization_weights — see PreTrainedConfig and
+        # PreTrainedPolicy._strip_normalization_buffers_from_state_dict.
+        # Thread is_main_process so the helper's INFO/WARNING fires once per
+        # load, not once per rank under DDP/FSDP.
+        acc = get_proc_accelerator()
+        is_main_process = acc.is_main_process if acc else True
+        transformed_state_dict, stripped_keys = cls._strip_normalization_buffers_from_state_dict(
+            transformed_state_dict, model.config, is_main_process=is_main_process
+        )
+
+        # When the strip removed keys, force strict=False on this load —
+        # otherwise the deliberately-dropped Normalize buffer keys would
+        # trigger RuntimeError("Missing key(s) ...") and mask the
+        # `skip_normalization_weights=True` semantics. Preserves strict=True
+        # for the default-load path (stripped_keys empty).
+        effective_strict = strict and not stripped_keys
+        msg = model.load_state_dict(transformed_state_dict, strict=effective_strict)
+
+        # Hide deliberately-stripped buffer keys from the missing-keys log so
+        # it does not contradict the INFO emitted by the strip helper just
+        # above. ``stripped_keys`` is empty when the flag is off (no-op).
+        unintended_missing = [k for k in msg.missing_keys if k not in stripped_keys]
+        log_model_loading_keys(unintended_missing, msg.unexpected_keys)
+
+        # When the strip ran, fail loudly if dataset_stats was not wired in.
+        # No-op for the default load path.
+        cls._assert_normalize_buffers_initialized(model, stripped_keys=stripped_keys)
         return model
 
     def get_optim_params(self) -> dict:
@@ -368,7 +422,12 @@ class PI0Policy(PreTrainedPolicy):
         if len(self._action_queue) <= self.config.safety_buffer:
             actions = self.sample_actions(batch, noise=noise)
             actions = rearrange(actions, "b c d -> c b d")
-            self._action_queue.extend(actions)
+            # sample_actions decodes the full chunk_size chunk, but only the first
+            # n_action_steps form the execution horizon (receding horizon). The queue's
+            # maxlen is n_action_steps, so extending with the whole chunk would silently
+            # drop the leading actions and execute the wrong tail; slice explicitly. When
+            # n_action_steps == chunk_size this is the whole chunk (unchanged behaviour).
+            self._action_queue.extend(actions[: self.config.n_action_steps])
         return self._action_queue.popleft()
 
     @torch.no_grad()
@@ -382,7 +441,8 @@ class PI0Policy(PreTrainedPolicy):
         Returns:
             The sampled actions tensor of shape (batch_size, action_chunk_length, action_dim).
         """
-        batch = self.normalize_inputs(batch)
+        dataset_index = self._resolve_dataset_index(batch)
+        batch = self.normalize_inputs(batch, dataset_index)
 
         images, img_masks = self.prepare_images(batch)
         lang_tokens, lang_masks = self.prepare_language(batch)
@@ -401,25 +461,34 @@ class PI0Policy(PreTrainedPolicy):
         original_action_dim = self.config.action_feature.shape[0]
         actions = actions[:, :, :original_action_dim]
 
-        actions = self.unnormalize_outputs({"actions": actions})["actions"]
+        actions = self.unnormalize_outputs({"actions": actions}, dataset_index)["actions"]
 
         return actions
 
     def forward(
-        self, batch: dict[str, Tensor], noise: Tensor | None = None, time: Tensor | None = None
-    ) -> dict[str, Tensor]:
+        self,
+        batch: dict[str, Tensor],
+        noise: Tensor | None = None,
+        time: Tensor | None = None,
+        return_per_sample: bool = False,
+    ) -> dict[str, Tensor | PerSampleLoss]:
         """Do a full training forward pass to compute the loss.
 
         Args:
             batch: Batch of data containing environment observations, actions, and targets.
             noise: Optional noise tensor.
             time: Optional time tensor.
+            return_per_sample: When True, also returns per-sample
+                ``MSE_per_sample``/``CE_per_sample`` (:class:`PerSampleLoss`) for the
+                validation per-(dataset, control_mode) breakdown. ``CE`` is a zero
+                stub for pi0, so ``CE_per_sample`` carries zero sum and count.
 
         Returns:
             A dictionary containing the loss components ("MSE" and "CE").
         """
-        batch = self.normalize_inputs(batch)
-        batch = self.normalize_targets(batch)
+        dataset_index = self._resolve_dataset_index(batch)
+        batch = self.normalize_inputs(batch, dataset_index)
+        batch = self.normalize_targets(batch, dataset_index)
 
         images, img_masks = self.prepare_images(batch)
         state = batch["state"]
@@ -429,9 +498,40 @@ class PI0Policy(PreTrainedPolicy):
 
         losses = self.model.forward(images, img_masks, lang_tokens, lang_masks, state, actions, noise, time)
 
+        # NB: pi0 keeps the masked reduction inline rather than routing through
+        # `opentau.policies.utils.flow_matching_masked_mse` (which pi05 / pi05_mem /
+        # pi06 / pi07*/low_level share). Two reasons:
+        #   - no RTI-style frozen prefix (the shared helper's `prefix_mask` would
+        #     always default to None here, which is fine, but…)
+        #   - AWR weighting (`use_awr`) needs to apply between the masking and the
+        #     reduction, and the shared helper reduces internally — so pi0 would
+        #     need an extra `sample_weights` knob in the helper signature just for
+        #     this one call site. Keeping it inline preserves the shared helper's
+        #     minimal API.
+        # Crop to max_action_dim before masking so the shapes are well-defined when
+        # the model's velocity head emits extra trailing dims.
+        losses = losses[:, :, : self.config.max_action_dim]
+
+        # Per-timestep mask (B, chunk, 1) — True for real action steps.
         if actions_is_pad is not None:
-            in_episode_bound = ~actions_is_pad
-            losses = losses * in_episode_bound.unsqueeze(-1)
+            timestep_mask = rearrange(~actions_is_pad, "b c -> b c 1")
+        else:
+            timestep_mask = torch.ones(
+                (losses.shape[0], losses.shape[1], 1), dtype=torch.bool, device=losses.device
+            )
+
+        # Per-dim mask (B, 1, D) — True for real action dims; backwards compatible
+        # all-True fallback when `real_action_dim` is absent.
+        dim_mask = make_action_dim_mask(
+            batch.get("real_action_dim"),
+            self.config.max_action_dim,
+            batch_size=losses.shape[0],
+            device=losses.device,
+        )
+        dim_mask = rearrange(dim_mask, "b d -> b 1 d")
+
+        full_mask = timestep_mask & dim_mask  # (B, chunk, D)
+        losses = losses * full_mask
 
         if self.config.use_awr:
             # weight loss based on exponent of advantage. Also clamp at awr_max_weight.
@@ -442,13 +542,24 @@ class PI0Policy(PreTrainedPolicy):
                 ),
                 "b -> b 1 1",
             )
-        # Remove padding
-        losses = losses[:, :, : self.config.max_action_dim]
 
-        # For backward pass
-        loss = losses.mean()
+        loss = losses.sum() / (full_mask.sum() + 1e-8)
 
-        return {"MSE": loss, "CE": torch.zeros_like(loss, requires_grad=True)}
+        out: dict[str, Tensor | PerSampleLoss] = {
+            "MSE": loss,
+            "CE": torch.zeros_like(loss, requires_grad=True),
+        }
+        if return_per_sample:
+            # ``losses`` is already masked (and AWR-weighted, if enabled), matching
+            # the scalar reduction; reduce over (chunk, dim) keeping the batch axis.
+            out["MSE_per_sample"] = PerSampleLoss(
+                sum=reduce(losses, "b c d -> b", "sum"),
+                count=reduce(full_mask.float(), "b c d -> b", "sum"),
+            )
+            # pi0 has no CE term; emit zero sum/count so it forms no CE groups.
+            zeros = torch.zeros(losses.shape[0], device=losses.device)
+            out["CE_per_sample"] = PerSampleLoss(sum=zeros, count=zeros.clone())
+        return out
 
     def prepare_images(self, batch: dict[str, Tensor]) -> tuple[list[Tensor], list[Tensor]]:
         """Apply Pi0 preprocessing to the images.
@@ -587,6 +698,7 @@ class PI0FlowMatching(nn.Module):
             train_expert_only=self.config.train_expert_only,
             attention_implementation=self.config.attention_implementation,
             dropout=self.config.dropout,
+            gradient_checkpointing=self.config.gradient_checkpointing,
         )
         self.paligemma_with_expert = PaliGemmaWithExpertModel(paligemma_with_export_config)
 
@@ -765,8 +877,12 @@ class PI0FlowMatching(nn.Module):
         action_time_mask = torch.ones(bsize, action_time_dim, dtype=torch.bool, device=device)
         pad_masks.append(action_time_mask)
 
-        # Set attention masks so that image, language and state inputs do not attend to action tokens
-        att_masks += [1] + ([0] * (self.config.n_action_steps - 1))
+        # Set attention masks so that image, language and state inputs do not attend to action tokens.
+        # The action block spans the full chunk_size (= the noise/x_t length, both in the training
+        # forward and inference). n_action_steps is the execution horizon applied later in
+        # select_action, not the number of action tokens; using it here would mismatch the
+        # chunk_size-length pad mask and crash make_att_2d_masks when n_action_steps < chunk_size.
+        att_masks += [1] + ([0] * (self.config.chunk_size - 1))
 
         embs = torch.cat(embs, dim=1)
         pad_masks = torch.cat(pad_masks, dim=1)
@@ -830,7 +946,10 @@ class PI0FlowMatching(nn.Module):
             use_cache=False,
             fill_kv_cache=False,
         )
-        suffix_out = suffix_out[:, -self.config.n_action_steps :]
+        # Supervise the whole chunk the model was trained to predict. n_action_steps
+        # is the inference-time execution horizon only and must not truncate the
+        # training target (chunk_size is the prediction horizon).
+        suffix_out = suffix_out[:, -self.config.chunk_size :]
         # Original openpi code, upcast attention output
         v_t = self.action_out_proj(suffix_out)
         v_t = v_t.to(dtype=torch.float32)
@@ -864,7 +983,11 @@ class PI0FlowMatching(nn.Module):
         device = state.device
 
         if noise is None:
-            actions_shape = (bsize, self.config.n_action_steps, self.config.max_action_dim)
+            # Decode the full trained chunk (chunk_size); select_action executes only the
+            # first n_action_steps (receding horizon). This must be chunk_size so the action
+            # tokens, the embed_suffix attention mask, and the denoise_step output slice all
+            # align -- otherwise v_t (chunk_size) mismatches x_t (n_action_steps) in the Euler step.
+            actions_shape = (bsize, self.config.chunk_size, self.config.max_action_dim)
             noise = self.sample_noise(actions_shape, device)
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
@@ -946,7 +1069,10 @@ class PI0FlowMatching(nn.Module):
             fill_kv_cache=False,
         )
         suffix_out = outputs_embeds[1]
-        suffix_out = suffix_out[:, -self.config.n_action_steps :]
+        # Denoise the full chunk_size chunk so v_t matches x_t in the Euler step.
+        # n_action_steps (execution horizon) is applied later in select_action, not
+        # at decode time.
+        suffix_out = suffix_out[:, -self.config.chunk_size :]
         v_t = self.action_out_proj(suffix_out)
         v_t = v_t.to(dtype=torch.float32)
         return v_t

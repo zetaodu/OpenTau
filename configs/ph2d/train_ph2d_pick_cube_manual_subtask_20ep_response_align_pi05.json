@@ -107,7 +107,7 @@
     "fast_action_ce_weight": 0.0,
     "include_discrete_actions_in_prefix": false,
     "embedding_alignment_weight": 0.05,
-    "embedding_alignment_source_key": "dataset_index",
+    "embedding_alignment_source_key": "dataset_repo_id",
     "embedding_alignment_same_response_only": true
   },
   "resume": false,

@@ -19,14 +19,29 @@ This module exports the configuration classes for available policies,
 such as PI0, PI05, and Value policy.
 """
 
+from .cosmos3.configuration_cosmos3 import Cosmos3Config as Cosmos3Config
 from .pi0.configuration_pi0 import PI0Config as PI0Config
 from .pi05.configuration_pi05 import PI05Config as PI05Config
 from .pi05.configuration_pi05 import PI05ContinuousStateConfig as PI05ContinuousStateConfig
 from .pi05_mem.configuration_pi05 import PI05MemConfig as PI05MemConfig
-from .pi07_paligemma.high_level_planner.configuration_pi07_high_level import (
+from .pi07.high_level_planner.configuration_pi07_high_level import (
     PI07HighLevelPlannerConfig as PI07HighLevelPlannerConfig,
 )
-from .pi07_paligemma.low_level_planner.configuration_pi07_low_level import (
-    PI07lowlevelPlannerConfig as PI07lowlevelPlannerConfig,
+from .pi07.low_level.configuration_pi07_low_level import (
+    PI07LowLevelConfig as PI07LowLevelConfig,
+)
+
+# Side-effect imports: the two ``pi07_paligemma`` config modules each carry an
+# ``@PreTrainedConfig.register_subclass(...)`` decorator that draccus relies on
+# to resolve ``--policy.type=pi07_paligemma_low_level`` /
+# ``pi07_paligemma_high_level_planner``. The high-level config class shares the
+# name ``PI07HighLevelPlannerConfig`` with its pi07 counterpart, so we cannot
+# re-export it from this package without shadowing the latter; importers reach
+# the class directly via its full module path or through ``get_policy_class``.
+from .pi07_paligemma.high_level_planner import (
+    configuration_pi07_high_level as _pi07_paligemma_high_level_config,  # noqa: F401
+)
+from .pi07_paligemma.low_level import (
+    configuration_pi07_low_level as _pi07_paligemma_low_level_config,  # noqa: F401
 )
 from .value.configuration_value import ValueConfig as ValueConfig

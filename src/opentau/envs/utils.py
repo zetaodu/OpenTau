@@ -30,6 +30,7 @@ from torchvision.transforms import Compose, Resize, ToTensor
 
 from opentau.configs.train import TrainPipelineConfig
 from opentau.datasets.lerobot_dataset import BaseDataset
+from opentau.envs.subgoal import SubgoalImageGenerator
 from opentau.utils.accelerate_utils import get_proc_accelerator
 from opentau.utils.utils import auto_torch_device
 
@@ -71,9 +72,21 @@ def preprocess_observation(np_observations: dict, cfg: TrainPipelineConfig) -> d
     return_observations["state"] = agent_pos
 
     batch_size = agent_pos.shape[0]
-    # add padding flags for cameras if needed
+    # Mirror training-time ``BaseDataset._standardize_images``: when the env exposes
+    # fewer cameras than the policy was trained with (e.g. LIBERO emits only
+    # ``camera0``/``camera1`` but the policy was trained with ``num_cams=4``),
+    # zero-fill the missing ``cameraN`` slots and flag them in ``img_is_pad``.
+    # Without this the eval batch has fewer image keys than any training batch,
+    # so the VLM sees a strictly shorter visual prefix than at training and
+    # ``Normalize`` prints a missing-key warning for every absent slot every step.
     if cfg.num_cams > 0:
-        return_observations["img_is_pad"] = torch.zeros((batch_size, cfg.num_cams), dtype=torch.bool)
+        img_is_pad = torch.zeros((batch_size, cfg.num_cams), dtype=torch.bool)
+        for i in range(cfg.num_cams):
+            key = f"camera{i}"
+            if key not in return_observations:
+                return_observations[key] = torch.zeros((batch_size, 3, *cfg.resolution), dtype=torch.float32)
+                img_is_pad[:, i] = True
+        return_observations["img_is_pad"] = img_is_pad
 
     # convert all floating point tensors to bfloat16 to save memory
     acc = get_proc_accelerator()
@@ -103,6 +116,63 @@ def are_all_envs_same_type(env: gym.vector.VectorEnv) -> bool:
     return all(t == first_type for t in types)
 
 
+def _single_env_attr_present(env: gym.Env, attr: str) -> bool:
+    r"""Whether a single (non-vector) env exposes wrapper attribute ``attr``.
+
+    Uses ``get_wrapper_attr`` (present on gymnasium ``0.29``), which searches the
+    wrapper stack and raises ``AttributeError`` when the attribute is absent.
+    Only call this on an in-process env — never across an ``AsyncVectorEnv``
+    pipe, where a raise tears the worker down (see :func:`_env_attr_present`).
+
+    Args:
+        env: A single (non-vector) Gym environment, e.g. a sub-env of a
+            ``SyncVectorEnv``.
+        attr: The wrapper attribute name to probe.
+
+    Returns:
+        ``True`` if ``attr`` is reachable on the env or any wrapper beneath it,
+        ``False`` otherwise.
+    """
+    try:
+        env.get_wrapper_attr(attr)
+        return True
+    except AttributeError:
+        return False
+
+
+def _env_attr_present(env: gym.vector.VectorEnv, attr: str) -> list[bool]:
+    r"""Return, per sub-env, whether wrapper attribute ``attr`` exists.
+
+    gymnasium ``>=1.0`` exposes ``Env.has_wrapper_attr`` — a non-raising,
+    async-safe presence check — and we use it directly when available. But the
+    RoboCasa / LIBERO stack caps gymnasium below ``1.0`` (via ``lerobot``),
+    where that method is absent. On ``0.29`` we must *not* emulate it by letting
+    ``env.call("get_wrapper_attr", attr)`` raise: on an ``AsyncVectorEnv`` (the
+    eval default, ``EnvConfig.use_async_envs``) the ``AttributeError`` propagates
+    inside gymnasium's worker to its ``finally: env.close()``, killing every
+    rollout sub-env before the rollout that reuses the same env runs. Instead:
+
+    * ``SyncVectorEnv`` — probe each sub-env directly via ``env.envs`` (in
+      process, never crosses a worker pipe), which also preserves the per-sub-env
+      granularity ``has_wrapper_attr`` would give.
+    * ``AsyncVectorEnv`` on gymnasium ``<1.0`` — there is no non-destructive
+      presence check across the pipe, so assume the attribute is present and skip
+      the (advisory-only) warning rather than risk tearing the rollout envs down.
+
+    Args:
+        env: A vectorized Gym environment (SyncVectorEnv or AsyncVectorEnv).
+        attr: The wrapper attribute name to probe on each sub-env.
+
+    Returns:
+        A length-``num_envs`` list of booleans, one per sub-env.
+    """
+    if hasattr(env, "has_wrapper_attr"):
+        return list(env.call("has_wrapper_attr", attr))
+    if isinstance(env, gym.vector.SyncVectorEnv):
+        return [_single_env_attr_present(sub_env, attr) for sub_env in env.envs]
+    return [True] * env.num_envs
+
+
 def check_env_attributes_and_types(env: gym.vector.VectorEnv) -> None:
     r"""Checks if all environments in a vectorized environment have 'task_description' or 'task' attributes.
     A warning will be raised if any environment is missing these attributes.
@@ -120,8 +190,8 @@ def check_env_attributes_and_types(env: gym.vector.VectorEnv) -> None:
                 "Only gym.vector.SyncVectorEnv and gym.vector.AsyncVectorEnv are supported for now."
             )
 
-        task_desc_set = env.call("has_wrapper_attr", "task_description")
-        task_set = env.call("has_wrapper_attr", "task")
+        task_desc_set = _env_attr_present(env, "task_description")
+        task_set = _env_attr_present(env, "task")
         if not all(td or t for td, t in zip(task_desc_set, task_set, strict=True)):
             warnings.warn(
                 "At least 1 environment does not have 'task_description' or 'task'. Some policies require these features.",
@@ -158,6 +228,94 @@ def add_envs_task(env: gym.vector.VectorEnv, observation: dict[str, Any]) -> dic
                 task_result[i] = t
 
     observation["prompt"] = task_result
+    return observation
+
+
+def add_eval_metadata(observation: dict[str, Any], cfg: TrainPipelineConfig) -> dict[str, Any]:
+    r"""Inject pi07 inference-time metadata from ``cfg.env.metadata``.
+
+    Numeric fields (``speed`` / ``quality`` / ``mistake``) are broadcast as
+    ``(num_envs,)`` tensors with a parallel ``{key}_is_pad=False`` flag,
+    using the same dtypes the dataset emits at training time
+    (``torch.long`` for ``speed`` / ``quality``, ``torch.bool`` for
+    ``mistake``). String fields (``robot_type`` / ``control_mode``) are
+    broadcast as ``list[str]`` of length ``num_envs``. Fields set to
+    ``None`` on the config are skipped, so the corresponding batch key
+    stays absent and the policy's ``prepare_metadata`` pad default kicks
+    in.
+
+    ``fps`` is the env's stepping frequency (:attr:`EnvConfig.fps`,
+    e.g. ``20`` for LIBERO) and is broadcast as a ``torch.long`` tensor
+    with ``fps_is_pad=False`` whenever ``meta.emit_fps`` is ``True``
+    (the default). Set ``emit_fps=False`` on ``EnvMetadataConfig`` to
+    skip it — useful when resuming a checkpoint trained without fps
+    conditioning.
+
+    ``cfg.env`` is guaranteed non-``None`` here — ``eval_policy``
+    dereferences ``cfg.env.type`` before the rollout loop starts.
+
+    Args:
+        observation: Observation dict produced by ``preprocess_observation``
+            (must contain ``state`` to source the batch size and device).
+        cfg: Training/eval pipeline config; reads ``cfg.env.metadata`` and
+            ``cfg.env.fps``.
+
+    Returns:
+        The observation dict, mutated in place.
+    """
+    meta = cfg.env.metadata
+    state = observation["state"]
+    batch_size = state.shape[0]
+    device = state.device
+
+    for key, dtype in (
+        ("speed", torch.long),
+        ("quality", torch.long),
+        ("mistake", torch.bool),
+    ):
+        val = getattr(meta, key)
+        if val is not None:
+            observation[key] = torch.tensor([val] * batch_size, dtype=dtype, device=device)
+            observation[f"{key}_is_pad"] = torch.zeros(batch_size, dtype=torch.bool, device=device)
+
+    for key in ("robot_type", "control_mode"):
+        val = getattr(meta, key)
+        if val is not None:
+            observation[key] = [val] * batch_size
+
+    if meta.emit_fps:
+        observation["fps"] = torch.tensor([cfg.env.fps] * batch_size, dtype=torch.long, device=device)
+        observation["fps_is_pad"] = torch.zeros(batch_size, dtype=torch.bool, device=device)
+
+    return observation
+
+
+def add_subgoal_images(
+    observation: dict[str, Any],
+    generator: SubgoalImageGenerator | None,
+) -> dict[str, Any]:
+    r"""Inject ``subgoal{k}`` / ``subgoal_is_pad`` keys from a generator.
+
+    Mirrors :func:`add_envs_task` / :func:`add_eval_metadata`: the generator
+    inspects ``observation`` (which already carries ``camera{k}``, ``state``,
+    ``img_is_pad``, ``prompt``, and any pi07 metadata keys) and returns the
+    subgoal batch keys the policy's ``prepare_subgoal_images`` consumes.
+
+    The caller is expected to have invoked ``generator.start_episode(prompts)``
+    once at the top of the rollout — the per-step ``__call__`` only reads the
+    cached choice. When ``generator`` is ``None``, this is a no-op and the
+    policy's missing-key fallback (zero subgoals, ``mask=False``) takes over.
+
+    Args:
+        observation: Observation dict mutated in place via ``.update(...)``.
+        generator: Subgoal image generator, or ``None`` to skip injection.
+
+    Returns:
+        The observation dict, mutated in place.
+    """
+    if generator is None:
+        return observation
+    observation.update(generator(observation))
     return observation
 
 

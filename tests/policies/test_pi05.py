@@ -16,6 +16,7 @@ import pytest
 import torch
 from einops import rearrange
 
+from opentau.policies.pi05.configuration_pi05 import PI05Config
 from opentau.policies.pi05.modeling_pi05 import (
     PI05Policy,
 )
@@ -261,7 +262,7 @@ class TestPI05Integration:
 
         # Initialize policy with unified training mode
         config = pi05_training_config.policy
-        policy = PI05Policy(config, dataset_stats=lerobot_dataset_metadata.stats)
+        policy = PI05Policy(config, per_dataset_stats=[lerobot_dataset_metadata.stats])
 
         # Test data preparation pipeline
         batch_size = 1
@@ -340,7 +341,7 @@ class TestPI05Integration:
             )
             args1 = tuple(args1)
             result = original_embed_prefix(*args1, **kwargs)
-            prefix_embs, prefix_pad_masks, prefix_att_masks = result
+            prefix_embs, prefix_pad_masks, prefix_att_masks, prefix_segment_ids = result
             captured_variables["prefix_pad_masks"] = prefix_pad_masks.clone()
             return result
 
@@ -361,13 +362,17 @@ class TestPI05Integration:
         policy.model.embed_prefix = original_embed_prefix
         policy.model.embed_suffix = original_embed_suffix
 
-        # check normalize and unnormalize by applying it on actions
+        # check normalize and unnormalize by applying it on actions. Per-dataset
+        # Normalize/Unnormalize now require an explicit `dataset_index`; we're
+        # calling the submodules directly here (bypassing the policy's
+        # `_resolve_dataset_index` helper), so pass a zero-row index manually.
         normalize_actions = policy.normalize_targets
         unnormalize_actions = policy.unnormalize_outputs
         action_output = {"actions": batch["actions"].to("cuda")}
+        dataset_index = torch.zeros(batch_size, dtype=torch.long, device="cuda")
         assert torch.allclose(
             action_output["actions"],
-            unnormalize_actions(normalize_actions(action_output))["actions"],
+            unnormalize_actions(normalize_actions(action_output, dataset_index), dataset_index)["actions"],
             atol=1e-6,
         )
 
@@ -492,7 +497,7 @@ class TestPI05Integration:
 
         def capture_embed_prefix_select_action(*args, **kwargs):
             result = original_embed_prefix_select_action(*args, **kwargs)
-            prefix_embs, prefix_pad_masks, prefix_att_masks = result
+            prefix_embs, prefix_pad_masks, prefix_att_masks, prefix_segment_ids = result
             captured_variables_select_action["prefix_pad_masks"] = prefix_pad_masks.clone()
             return result
 
@@ -571,3 +576,363 @@ class TestPI05Integration:
         )
 
         assert action.shape == (1, policy.config.max_action_dim)
+
+
+# Loc-token regression — confirm the `<locNNNN>` strings flow through pi05's
+# tokenizer + embedding + response_ce_loss path without shape errors and
+# produce a finite loss. Guarded by GPU because instantiating the full
+# PaliGemma backbone is heavy.
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+def test_pi05_loc_tokens_in_response_produce_finite_loss(pi05_training_config, lerobot_dataset_metadata):
+    """π0.5: a response containing `<loc0042>` should encode each loc string
+    as a single token (not BPE-fragment), get embedded by the existing
+    PaliGemma `embed_language_tokens`, and produce a finite `response_ce_loss`
+    on a one-batch forward pass. Regression for the `ensure_loc_tokens`
+    promotion wired in `PI05Policy.__init__` / `PI05FlowMatching.__init__`."""
+
+    config = pi05_training_config.policy
+    policy = PI05Policy(config, per_dataset_stats=[lerobot_dataset_metadata.stats])
+
+    # PI05Policy and PI05FlowMatching share a single tokenizer instance so
+    # token IDs cannot drift between the two layers.
+    assert policy.language_tokenizer is policy.model.language_tokenizer
+    # The promotion makes <locNNNN> a single-token match on the (shared)
+    # tokenizer.
+    tok = policy.language_tokenizer
+    assert len(tok.encode("<loc0042>", add_special_tokens=False)) == 1
+    assert len(tok.encode("<loc1023>", add_special_tokens=False)) == 1
+
+    batch_size = 1
+    batch = {
+        "camera0": torch.randn(batch_size, 3, 224, 224),
+        "camera1": torch.randn(batch_size, 3, 224, 224),
+        "state": torch.randn(batch_size, config.max_state_dim),
+        "actions": torch.randn(batch_size, config.chunk_size, config.max_action_dim),
+        "prompt": ["detect red block"],
+        "response": ["<loc0234><loc0567><loc0890><loc1023> red block"],
+        "img_is_pad": torch.zeros(batch_size, 2, dtype=torch.bool),
+        "action_is_pad": torch.zeros(batch_size, config.chunk_size, dtype=torch.bool),
+    }
+
+    policy.to(dtype=torch.bfloat16, device="cuda")
+    batch_cuda = {
+        k: v.to("cuda", non_blocking=True, dtype=torch.bfloat16) if isinstance(v, torch.Tensor) else v
+        for k, v in batch.items()
+    }
+    batch_cuda["action_is_pad"] = batch_cuda["action_is_pad"].to(dtype=torch.bool)
+
+    try:
+        loss = policy.forward(batch_cuda)
+        assert isinstance(loss, dict)
+        assert "MSE" in loss and "CE" in loss
+        assert all(v.isfinite() for v in loss.values()), f"Non-finite loss with loc tokens: {loss}"
+    finally:
+        # Free ~6 GB of PaliGemma weights so adjacent GPU tests in the same
+        # process don't OOM on a single-GPU dev box.
+        del policy
+        torch.cuda.empty_cache()
+
+
+class TestPI05ExecutionHorizon:
+    """Regression coverage for ``n_action_steps`` as a short execution horizon.
+
+    ``chunk_size`` is the trained prediction horizon (always decoded);
+    ``n_action_steps`` (<= chunk_size) is how many actions are executed before
+    re-querying. ``n_action_steps < chunk_size`` used to broadcast-crash the
+    denoise/MSE paths and trip the queue assert; these CPU tests guard that path.
+    """
+
+    MAX_STATE_DIM = 32
+    MAX_ACTION_DIM = 32
+
+    @classmethod
+    def _config(cls, chunk_size=10, n_action_steps=3, max_delay=0):
+        return PI05Config(
+            n_obs_steps=1,
+            chunk_size=chunk_size,
+            n_action_steps=n_action_steps,
+            max_delay=max_delay,
+            max_state_dim=cls.MAX_STATE_DIM,
+            max_action_dim=cls.MAX_ACTION_DIM,
+        )
+
+    def test_guard_rejects_short_horizon_with_delay(self):
+        # A shortened execution horizon is not compatible with the real-time
+        # delay prefix path; the config must reject it loudly.
+        with pytest.raises(ValueError, match="max_delay"):
+            self._config(chunk_size=10, n_action_steps=3, max_delay=2)
+
+    def test_guard_allows_short_horizon_without_delay(self):
+        cfg = self._config(chunk_size=10, n_action_steps=3, max_delay=0)
+        assert (cfg.chunk_size, cfg.n_action_steps, cfg.max_delay) == (10, 3, 0)
+
+    def test_guard_allows_full_horizon_with_delay(self):
+        # n_action_steps == chunk_size keeps the real-time-delay path available.
+        cfg = self._config(chunk_size=10, n_action_steps=10, max_delay=2)
+        assert cfg.max_delay == 2
+
+    def test_select_action_executes_first_n_then_requeries(self):
+        """Model decodes the full ``chunk_size`` chunk, but ``select_action``
+        executes only the first ``n_action_steps`` before re-querying.
+        """
+        chunk_size, n_steps, bsz = 10, 3, 2
+        cfg = self._config(chunk_size=chunk_size, n_action_steps=n_steps, max_delay=0)
+
+        policy = object.__new__(PI05Policy)
+        policy.config = cfg
+        policy.eval = lambda: None  # bypass nn.Module.eval (no __init__ was run)
+        PI05Policy.reset(policy)
+
+        calls = {"n": 0}
+
+        def fake_sample_actions(batch, noise=None, action_prefix=None, delay=None):
+            # Return a full chunk_size chunk; element value encodes
+            # (call_index * 1000 + timestep) so we can assert which timesteps run.
+            calls["n"] += 1
+            ts = torch.arange(chunk_size, dtype=torch.float32).reshape(1, chunk_size, 1)
+            return (calls["n"] * 1000 + ts).expand(bsz, chunk_size, self.MAX_ACTION_DIM).clone()
+
+        policy.sample_actions = fake_sample_actions
+        batch = {"state": torch.zeros(bsz, self.MAX_STATE_DIM)}
+
+        # First n_steps actions all come from a single decode (call 1), in order.
+        acts = [PI05Policy.select_action(policy, batch) for _ in range(n_steps)]
+        assert calls["n"] == 1
+        assert [tuple(a.shape) for a in acts] == [(bsz, self.MAX_ACTION_DIM)] * n_steps
+        assert [a[0, 0].item() for a in acts] == [1000.0, 1001.0, 1002.0]
+
+        # Queue drained after n_action_steps -> next call re-queries (call 2).
+        a_next = PI05Policy.select_action(policy, batch)
+        assert calls["n"] == 2
+        assert a_next[0, 0].item() == 2000.0
+
+    def test_embed_suffix_attn_mask_spans_full_chunk(self, monkeypatch):
+        """Real-path guard the mocked select_action test above misses.
+
+        ``embed_suffix`` must build the action attention mask over the full
+        ``chunk_size`` (= the noise/x_t length), not ``n_action_steps``. Before the
+        fix it used ``n_action_steps``, so for ``n_action_steps < chunk_size`` the
+        returned ``att_masks`` (len ``n_action_steps``) and ``pad_masks`` (len
+        ``chunk_size``) mismatched and ``make_att_2d_masks`` crashed -- in both the
+        training forward and the inference denoise step, upstream of the Euler step.
+        """
+        import torch.nn as nn
+
+        from opentau.policies.pi05.modeling_pi05 import PI05FlowMatching
+
+        mod = "opentau.policies.pi05.modeling_pi05"
+        monkeypatch.setattr(f"{mod}._preferred_dtype", lambda: torch.float32)
+        monkeypatch.setattr(
+            f"{mod}.create_sinusoidal_pos_embedding",
+            lambda timestep, dim, **kw: torch.zeros(timestep.shape[0], dim),
+        )
+
+        cfg = self._config(chunk_size=10, n_action_steps=3, max_delay=0)
+        fm = object.__new__(PI05FlowMatching)
+        nn.Module.__init__(fm)  # set up _modules so we can attach the stub layers
+        fm.config = cfg
+        fm.action_in_proj = nn.Identity()
+        fm.time_mlp_in = nn.Identity()
+        fm.time_mlp_out = nn.Identity()
+
+        out = PI05FlowMatching.embed_suffix(
+            fm, torch.zeros(1, cfg.chunk_size, cfg.max_action_dim), torch.zeros(1)
+        )
+        pad_masks, att_masks = out[1], out[2]
+        assert pad_masks.shape[1] == att_masks.shape[1] == cfg.chunk_size
+
+
+class TestPI05ModalityEmbedding:
+    """CPU coverage for the opt-in modality-specific learnable embedding.
+
+    ``embed_prefix`` gained a per-token ``segment_ids`` slot and an additive
+    learnable ``modality_embedding`` table gated on ``use_modality_embedding``.
+    These tests build a ``PI05FlowMatching`` shell with stubbed embedders (no
+    real PaliGemma weights, so they run on CPU) and guard two properties:
+
+      1. **Zero-init no-op** -- enabling ``use_modality_embedding`` on a freshly
+         (zero-)initialized table leaves the prefix embeddings bit-identical to
+         the feature being off, so turning it on for an existing checkpoint is a
+         no-op at step 0.
+      2. **``segment_ids`` length alignment** -- ``segment_ids`` stays the same
+         length as ``embs`` / ``pad_masks`` / ``att_masks`` across every
+         optional-block combination (state / response / discrete actions),
+         guarding the parallel ``segment_ids += [...]`` appends from drifting
+         out of sync with the ``att_masks`` appends if the layout changes later.
+    """
+
+    HIDDEN = 8
+    N_IMG_TOKENS = 3
+    MAX_STATE_DIM = 4
+    MAX_ACTION_DIM = 4
+
+    class _FakePaliGemma(torch.nn.Module):
+        """Deterministic, weight-free stand-in for ``paligemma_with_expert``."""
+
+        def __init__(self, hidden, n_img_tokens):
+            super().__init__()
+            self.hidden = hidden
+            self.n_img_tokens = n_img_tokens
+
+        def embed_image(self, img):
+            b = img.shape[0]
+            grid = torch.arange(self.n_img_tokens * self.hidden, dtype=torch.float32)
+            grid = grid.reshape(1, self.n_img_tokens, self.hidden) * 0.001
+            return grid.expand(b, -1, -1).clone()
+
+        def embed_language_tokens(self, tokens):
+            base = tokens.float().unsqueeze(-1)  # (b, t, 1)
+            return (base + torch.arange(self.hidden, dtype=torch.float32)) * 0.01
+
+        def embed_discrete_actions(self, discrete_actions):
+            base = discrete_actions.float().unsqueeze(-1)  # (b, t, 1)
+            return (base + 1.0 + torch.arange(self.hidden, dtype=torch.float32)) * 0.02
+
+    class _FakeTokenizer:
+        def encode(self, text, add_special_tokens=False):
+            # Deterministic, length-dependent so different indicator strings get
+            # different (but stable) token counts.
+            return list(range(len(text) % 3 + 1))
+
+    @classmethod
+    def _config(cls, *, use_modality_embedding, predict_response=False, state_type="discrete"):
+        return PI05Config(
+            n_obs_steps=1,
+            chunk_size=4,
+            n_action_steps=4,
+            max_state_dim=cls.MAX_STATE_DIM,
+            max_action_dim=cls.MAX_ACTION_DIM,
+            state_type=state_type,
+            predict_response=predict_response,
+            use_modality_embedding=use_modality_embedding,
+        )
+
+    def _build_fm(
+        self, monkeypatch, *, use_modality_embedding, predict_response=False, state_type="discrete", fill=None
+    ):
+        import torch.nn as nn
+
+        from opentau.policies.pi05.modeling_pi05 import PI05FlowMatching
+
+        mod = "opentau.policies.pi05.modeling_pi05"
+        monkeypatch.setattr(f"{mod}._preferred_dtype", lambda: torch.float32)
+
+        cfg = self._config(
+            use_modality_embedding=use_modality_embedding,
+            predict_response=predict_response,
+            state_type=state_type,
+        )
+        fm = object.__new__(PI05FlowMatching)
+        nn.Module.__init__(fm)  # set up _modules so we can attach stub layers
+        fm.config = cfg
+        # Seed so the random state_proj weights match across on/off builds, which
+        # the zero-init no-op equivalence check relies on.
+        torch.manual_seed(0)
+        fm.paligemma_with_expert = self._FakePaliGemma(self.HIDDEN, self.N_IMG_TOKENS)
+        fm.language_tokenizer = self._FakeTokenizer()
+        fm.state_proj = nn.Linear(self.MAX_STATE_DIM, self.HIDDEN)
+        if use_modality_embedding:
+            emb = nn.Embedding(PI05FlowMatching._NUM_PREFIX_MODALITIES, self.HIDDEN)
+            nn.init.zeros_(emb.weight)
+            if fill is not None:
+                with torch.no_grad():
+                    emb.weight.copy_(fill)
+            fm.modality_embedding = emb
+        return fm
+
+    def _inputs(self, bsize=2, *, state=False, response=False, discrete=False):
+        kwargs = {
+            "images": [torch.zeros(bsize, 3, 8, 8)],
+            "img_masks": [torch.ones(bsize, dtype=torch.bool)],
+            "lang_tokens": torch.arange(bsize * 5).reshape(bsize, 5) % 11,
+            "lang_masks": torch.ones(bsize, 5, dtype=torch.bool),
+        }
+        if state:
+            kwargs["state"] = torch.randn(bsize, self.MAX_STATE_DIM)
+        if response:
+            kwargs["response_tokens"] = torch.arange(bsize * 4).reshape(bsize, 4) % 7
+            kwargs["response_masks"] = torch.ones(bsize, 4, dtype=torch.bool)
+        if discrete:
+            kwargs["discrete_actions"] = torch.arange(bsize * 6).reshape(bsize, 6) % 13
+            kwargs["discrete_action_masks"] = torch.ones(bsize, 6, dtype=torch.bool)
+        return kwargs
+
+    def test_zero_init_modality_embedding_is_noop(self, monkeypatch):
+        """With a zero-initialized table, the additive modality embedding must
+        leave ``embs`` bit-identical to running with the feature off."""
+        from opentau.policies.pi05.modeling_pi05 import PI05FlowMatching
+
+        inputs = self._inputs(state=True, response=True, discrete=True)
+
+        fm_off = self._build_fm(
+            monkeypatch, use_modality_embedding=False, predict_response=True, state_type="continuous"
+        )
+        embs_off, pad_off, att_off, seg_off = PI05FlowMatching.embed_prefix(fm_off, **inputs)
+
+        fm_on = self._build_fm(
+            monkeypatch, use_modality_embedding=True, predict_response=True, state_type="continuous"
+        )
+        embs_on, pad_on, att_on, seg_on = PI05FlowMatching.embed_prefix(fm_on, **inputs)
+
+        assert torch.equal(embs_off, embs_on)  # zero-init -> exact no-op
+        assert torch.equal(pad_off, pad_on)
+        assert torch.equal(att_off, att_on)
+        assert torch.equal(seg_off, seg_on)
+
+    def test_nonzero_modality_embedding_shifts_embs(self, monkeypatch):
+        """A non-zero table must actually change ``embs`` (guards that the
+        additive branch fires), shifting each row by its modality vector."""
+        from opentau.policies.pi05.modeling_pi05 import PI05FlowMatching
+
+        inputs = self._inputs(state=True, response=True, discrete=True)
+
+        fm_off = self._build_fm(
+            monkeypatch, use_modality_embedding=False, predict_response=True, state_type="continuous"
+        )
+        embs_off, _, _, seg_off = PI05FlowMatching.embed_prefix(fm_off, **inputs)
+
+        fill = torch.arange(
+            PI05FlowMatching._NUM_PREFIX_MODALITIES * self.HIDDEN, dtype=torch.float32
+        ).reshape(PI05FlowMatching._NUM_PREFIX_MODALITIES, self.HIDDEN)
+        fm_on = self._build_fm(
+            monkeypatch,
+            use_modality_embedding=True,
+            predict_response=True,
+            state_type="continuous",
+            fill=fill,
+        )
+        embs_on, _, _, seg_on = PI05FlowMatching.embed_prefix(fm_on, **inputs)
+
+        assert torch.equal(seg_off, seg_on)
+        assert not torch.equal(embs_off, embs_on)
+        # The delta at each token must equal that token's modality vector.
+        expected_delta = fill[seg_on]
+        assert torch.allclose(embs_on - embs_off, expected_delta, atol=1e-5)
+
+    @pytest.mark.parametrize("state", [False, True])
+    @pytest.mark.parametrize("response", [False, True])
+    @pytest.mark.parametrize("discrete", [False, True])
+    def test_segment_ids_length_matches_embs(self, monkeypatch, state, response, discrete):
+        """``segment_ids`` must stay length-aligned with ``embs`` / ``pad_masks``
+        / ``att_masks`` across every optional-block combination."""
+        from opentau.policies.pi05.modeling_pi05 import PI05FlowMatching
+
+        inputs = self._inputs(state=state, response=response, discrete=discrete)
+        fm = self._build_fm(
+            monkeypatch,
+            use_modality_embedding=True,
+            predict_response=response,
+            state_type="continuous" if state else "discrete",
+        )
+        embs, pad_masks, att_masks, segment_ids = PI05FlowMatching.embed_prefix(fm, **inputs)
+
+        seq_len = embs.shape[1]
+        assert pad_masks.shape[1] == seq_len
+        assert att_masks.shape[1] == seq_len
+        assert segment_ids.shape == (embs.shape[0], seq_len)
+        # Slots must stay within the table the embedding was sized for.
+        assert int(segment_ids.max()) < PI05FlowMatching._NUM_PREFIX_MODALITIES
+        assert int(segment_ids.min()) >= 0

@@ -88,6 +88,9 @@ import datasets
 import jsonlines
 import numpy as np
 import packaging.version
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import torch
 from datasets.table import embed_table_storage
 from huggingface_hub import DatasetCard, DatasetCardData, HfApi
@@ -115,6 +118,26 @@ TASKS_PATH = "meta/tasks.jsonl"
 DEFAULT_VIDEO_PATH = "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4"
 DEFAULT_PARQUET_PATH = "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet"
 DEFAULT_IMAGE_PATH = "images/{image_key}/episode_{episode_index:06d}/frame_{frame_index:06d}.png"
+
+# --- LeRobot v3.0 "file consolidation" format (read-only support) ------------
+# v3.0 packs many episodes into a single parquet / mp4 instead of one file per
+# episode. The data/video path templates below are read from each dataset's own
+# `meta/info.json` (`data_path`/`video_path`), exactly like v2.1; these
+# constants are used for the metadata glob and tests. The per-episode mapping
+# (which file + row/timestamp range an episode occupies) lives in the parquet
+# `meta/episodes/**/*.parquet`, and tasks moved to `meta/tasks.parquet`. See
+# `load_episodes_v30` / `load_tasks_v30`.
+V30_DATA_PATH = "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
+V30_VIDEO_PATH = "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"
+V30_EPISODES_DIR = "meta/episodes"
+V30_EPISODES_PATH = "meta/episodes/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
+V30_TASKS_PATH = "meta/tasks.parquet"
+
+# Newest dataset format the loader can READ. The write path stays v2.1
+# (`CODEBASE_VERSION` in lerobot_dataset.py); this is the upper bound used when
+# resolving a Hub revision so a v3.0-only repo loads instead of raising
+# `ForwardCompatibilityError`.
+READ_CODEBASE_VERSION = "v3.0"
 
 DATASET_CARD_TEMPLATE = """
 ---
@@ -525,6 +548,230 @@ def load_episodes_stats(local_dir: Path) -> dict[int, dict[str, dict[str, np.nda
     }
 
 
+def load_tasks_v30(local_dir: Path) -> tuple[dict, dict]:
+    """Load tasks from the v3.0 ``meta/tasks.parquet`` file.
+
+    v3.0 replaces ``tasks.jsonl`` with a parquet indexed by the task string
+    (named ``task``) holding an integer ``task_index`` column. Returns the same
+    ``(tasks, task_to_task_index)`` contract as :func:`load_tasks`.
+    """
+    df = pd.read_parquet(local_dir / V30_TASKS_PATH).reset_index()
+    if "task" not in df.columns and "index" in df.columns:
+        # Unnamed index fallback: the task string surfaced as the generic "index".
+        df = df.rename(columns={"index": "task"})
+    tasks = {int(ti): str(t) for t, ti in zip(df["task"], df["task_index"], strict=True)}
+    tasks = dict(sorted(tasks.items()))
+    task_to_task_index = {task: task_index for task_index, task in tasks.items()}
+    return tasks, task_to_task_index
+
+
+# Process-level cache of parsed v3.0 episode metadata, keyed by a content
+# signature of the dataset's episode parquet shards. A mixture often lists the
+# same repo under several configs (different episode subsets / weights); without
+# this each config re-parses the full episode table (pathological for large
+# datasets). The cached dicts are read-only on the training path (the only
+# writers are the dataset-*creation* `save_episode` path), so sharing them across
+# configs is safe.
+_V30_META_CACHE: dict[tuple, tuple[dict, dict]] = {}
+
+
+def _v30_meta_cache_key(local_dir: Path) -> tuple:
+    """Content-addressed cache key for v3.0 episode metadata.
+
+    Combines the resolved dataset dir with a ``(path, size, mtime)`` signature of
+    every episode parquet shard, so the cache hits when the same repo is loaded
+    again but auto-invalidates if the on-disk metadata changes.
+
+    Args:
+        local_dir: Dataset root directory.
+    """
+    episodes_dir = Path(local_dir) / V30_EPISODES_DIR
+    sig = tuple(
+        (str(f), st.st_size, st.st_mtime_ns)
+        for f in sorted(episodes_dir.glob("**/*.parquet"))
+        for st in (f.stat(),)
+    )
+    return (str(Path(local_dir).resolve()), sig)
+
+
+def _read_v30_episodes_arrow(local_dir: Path) -> pa.Table:
+    """Read and row-concat all v3.0 ``meta/episodes/**/*.parquet`` shards as one
+    Arrow table.
+
+    One row per episode, sorted by shard path so episodes stay in ascending
+    order. Columns carry the data/video file mapping
+    (``data/chunk_index``, ``data/file_index``, ``videos/{key}/...``),
+    ``dataset_from_index``/``dataset_to_index``, the legacy ``tasks``/``length``,
+    and flattened ``stats/{feature}/{stat}`` per-episode statistics. Read as
+    Arrow (not pandas) so columns -- especially the per-episode ``stats/*`` list
+    columns -- can be materialized to numpy column-wise, avoiding a slow per-cell
+    Python coercion.
+
+    Args:
+        local_dir: Dataset root directory.
+    """
+    episodes_dir = local_dir / V30_EPISODES_DIR
+    files = sorted(episodes_dir.glob("**/*.parquet"))
+    if not files:
+        raise FileNotFoundError(f"No v3.0 episode metadata parquet found under {episodes_dir}")
+    return pa.concat_tables([pq.read_table(f) for f in files])
+
+
+def load_episodes_v30(local_dir: Path, episodes_table: pa.Table | None = None) -> dict[int, dict]:
+    """Load episodes from the v3.0 ``meta/episodes/**/*.parquet`` shards.
+
+    Emits the same ``{episode_index: {...}}`` shape as :func:`load_episodes`, so
+    ``get_episode_data_index``, the per-episode caches, and the file-path
+    accessors are unchanged. Each value additionally carries the v3.0
+    file-mapping columns. The flattened ``stats/*`` columns are dropped here and
+    loaded separately by :func:`load_episodes_stats_v30`.
+
+    Columns are read column-wise (Arrow ``to_pylist`` per column, then zipped into
+    per-episode rows) instead of ``DataFrame.to_dict(orient="records")``, which is
+    materially faster on large episode tables.
+
+    Args:
+        local_dir: Dataset root directory.
+        episodes_table: Optional pre-read Arrow table so the shards are parsed
+            once across episodes + stats (see :func:`load_episodes_and_stats_v30`).
+    """
+    table = episodes_table if episodes_table is not None else _read_v30_episodes_arrow(local_dir)
+    keep = [c for c in table.column_names if not c.startswith("stats/")]
+    columns = {c: table.column(c).to_pylist() for c in keep}
+    ep_index = columns["episode_index"]
+    episodes: dict[int, dict] = {}
+    for i in range(len(ep_index)):
+        record = {c: columns[c][i] for c in keep}
+        ep_idx = int(record["episode_index"])
+        record["episode_index"] = ep_idx
+        record["length"] = int(record["length"])
+        if record.get("tasks") is not None:
+            # Arrow list<string> -> python list already; normalize defensively.
+            record["tasks"] = list(record["tasks"])
+        episodes[ep_idx] = record
+    return dict(sorted(episodes.items()))
+
+
+def _deep_float_array(value) -> np.ndarray:
+    """Recursively coerce a parquet stat cell into a clean float ndarray.
+
+    Fallback for the rare ragged ``stats/*`` column that cannot be materialized
+    column-wise (see :func:`load_episodes_stats_v30`). Image/video stats
+    round-trip from parquet as deeply nested *object* arrays (ndarrays whose
+    elements are themselves object ndarrays, e.g. a ``(3,)`` object array of
+    ``(1,)`` object arrays of ``(1,)`` float arrays). A single ``ndarray.tolist()``
+    does not recurse through object dtype, leaving an ``object``-dtype array that
+    breaks numeric ops like ``np.isfinite`` in ``aggregate_stats``. This walks
+    every nested ndarray down to plain Python floats so ``np.array`` rebuilds a
+    clean float array with the stored shape.
+
+    Args:
+        value: A single ``stats/*`` parquet cell.
+    """
+
+    def _deep(x):
+        if hasattr(x, "tolist"):
+            x = x.tolist()
+        if isinstance(x, (list, tuple)):
+            return [_deep(e) for e in x]
+        return float(x)
+
+    return np.array(_deep(value), dtype=np.float64)
+
+
+def load_episodes_stats_v30(
+    local_dir: Path, episodes_table: pa.Table | None = None
+) -> dict[int, dict[str, dict[str, np.ndarray]]]:
+    """Reconstruct per-episode stats from the flattened ``stats/*`` columns of
+    the v3.0 episodes parquet. Returns the same shape as
+    :func:`load_episodes_stats` so ``aggregate_stats`` accepts v3.0 stats
+    identically: ``count`` is ``(1,)`` int and image/video stats are ``(C, 1, 1)``.
+
+    Each ``stats/*`` column is materialized to numpy *column-wise* -- flatten the
+    Arrow list column once and reshape to ``(num_episodes, -1)`` -- instead of a
+    per-cell Python coercion, which is the dominant cost when loading large v3.0
+    episode tables. A ragged column (non-uniform per-episode length) falls back to
+    the per-cell path.
+
+    Args:
+        local_dir: Dataset root directory.
+        episodes_table: Optional pre-read Arrow table so the shards are parsed
+            once across episodes + stats (see :func:`load_episodes_and_stats_v30`).
+    """
+    table = episodes_table if episodes_table is not None else _read_v30_episodes_arrow(local_dir)
+    stat_cols = [c for c in table.column_names if c.startswith("stats/")]
+    ep_index = table.column("episode_index").to_numpy()
+    n = len(ep_index)
+
+    # Materialize each stat column to an (n, -1) numpy block in one vectorized
+    # pass; only a ragged column falls back to per-cell coercion. Uniform
+    # per-episode dimensionality is assumed (true for well-formed v3.0 stats):
+    # the ``size % n == 0`` guard catches the common ragged case, but a
+    # divisible-yet-ragged column would still be reshaped wrongly, not fall back.
+    col_rows: dict[str, Any] = {}
+    for col in stat_cols:
+        chunked = table.column(col).combine_chunks()
+        flat = chunked
+        while pa.types.is_list(flat.type) or pa.types.is_large_list(flat.type):
+            flat = flat.flatten()
+        values = np.asarray(flat.to_numpy(zero_copy_only=False))
+        if n and values.size % n == 0:
+            col_rows[col] = values.reshape(n, -1)
+        else:
+            col_rows[col] = [_deep_float_array(v) for v in chunked.to_pylist()]
+
+    # Precompute (feature, stat, kind) per column so the per-episode loop is tight.
+    col_meta: list[tuple[str, str, str, str]] = []
+    features: list[str] = []
+    for col in stat_cols:
+        # col == "stats/{feature}/{stat}"; feature names use dots, not slashes.
+        _, feature, stat = col.split("/", 2)
+        kind = "count" if stat == "count" else ("image" if "image" in feature else "vector")
+        col_meta.append((col, feature, stat, kind))
+        if feature not in features:
+            features.append(feature)
+
+    episodes_stats: dict[int, dict[str, dict[str, np.ndarray]]] = {}
+    for i in range(n):
+        per_feature: dict[str, dict[str, np.ndarray]] = {f: {} for f in features}
+        for col, feature, stat, kind in col_meta:
+            v = col_rows[col][i]
+            if kind == "count":
+                v = np.asarray(v).reshape(-1).astype(np.int64)
+            elif kind == "image":
+                # normalize to (C, 1, 1) like compute_stats._assert_type_and_shape.
+                v = np.asarray(v, dtype=np.float64).reshape(-1, 1, 1)
+            else:
+                v = np.asarray(v, dtype=np.float64).reshape(-1)
+            per_feature[feature][stat] = v
+        episodes_stats[int(ep_index[i])] = per_feature
+    return dict(sorted(episodes_stats.items()))
+
+
+def load_episodes_and_stats_v30(
+    local_dir: Path,
+) -> tuple[dict[int, dict], dict[int, dict[str, dict[str, np.ndarray]]]]:
+    """Load v3.0 episodes and per-episode stats, parsing the metadata shards once.
+
+    The episode-metadata shards are read a single time (one Arrow table) and
+    split into the :func:`load_episodes_v30` and :func:`load_episodes_stats_v30`
+    results. The result is cached per ``local_dir`` (keyed by a content
+    signature), so a mixture that lists the same repo under several configs parses
+    its metadata once instead of once per config.
+
+    Args:
+        local_dir: Dataset root directory.
+    """
+    cache_key = _v30_meta_cache_key(local_dir)
+    cached = _V30_META_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    table = _read_v30_episodes_arrow(local_dir)
+    result = (load_episodes_v30(local_dir, table), load_episodes_stats_v30(local_dir, table))
+    _V30_META_CACHE[cache_key] = result
+    return result
+
+
 def backward_compatible_episodes_stats(
     stats: dict[str, dict[str, np.ndarray]], episodes: Iterable[int]
 ) -> dict[int, dict[str, dict[str, np.ndarray]]]:
@@ -568,12 +815,56 @@ def load_image_as_numpy(
     return img_array
 
 
+_DROPPED_NONTENSOR_COLUMNS_WARNED: set[str] = set()
+
+
+def _warn_dropped_nontensor_column_once(key: str) -> None:
+    """Warn once per column that a non-tensorizable field was dropped.
+
+    Args:
+        key: Name of the column dropped from the sample dict.
+    """
+    if key not in _DROPPED_NONTENSOR_COLUMNS_WARNED:
+        _DROPPED_NONTENSOR_COLUMNS_WARNED.add(key)
+        logging.warning(
+            "hf_transform_to_torch: dropping column %r whose values are not "
+            "convertible to tensors (e.g. a dict/struct annotation column such "
+            "as `language_persistent`). It is not a model input; this is "
+            "expected for datasets carrying auxiliary annotation fields.",
+            key,
+        )
+
+
+def _is_dict_like(value) -> bool:
+    """Return True if a column value is a dict or a list/tuple of dicts.
+
+    Such values come from struct / list-of-struct parquet columns (e.g.
+    chat-style ``language_persistent`` annotations) and cannot be converted to
+    tensors. Plain numeric scalars/sequences (and string columns) are not
+    dict-like, so a genuinely malformed model-input column still raises loudly at
+    ``torch.tensor`` instead of being silently dropped.
+
+    Args:
+        value: A single column value taken from one dataset row.
+    """
+    if isinstance(value, dict):
+        return True
+    if isinstance(value, (list, tuple)) and value:
+        return _is_dict_like(value[0])
+    return False
+
+
 def hf_transform_to_torch(items_dict: dict[str, list]):
     """Get a transform function that convert items from Hugging Face dataset (pyarrow)
     to torch tensors. Importantly, images are converted from PIL, which corresponds to
     a channel last representation (h w c) of uint8 type, to a torch image representation
     with channel first (c h w) of float32 type in range [0,1].
+
+    Columns whose values cannot be converted to tensors (e.g. dict/struct
+    annotation columns such as ``language_persistent``) are not model inputs and
+    are dropped from the returned dict rather than crashing the dataloader.
     """
+    drop_keys: list[str] = []
     for key in items_dict:
         first_item = items_dict[key][0]
         if isinstance(first_item, PILImage.Image):
@@ -581,8 +872,20 @@ def hf_transform_to_torch(items_dict: dict[str, list]):
             items_dict[key] = [to_tensor(img) for img in items_dict[key]]
         elif first_item is None:
             pass
+        elif _is_dict_like(first_item):
+            # Struct / list-of-struct annotation columns (e.g. chat-style
+            # language annotations such as `language_persistent`) are not model
+            # inputs and cannot be converted to tensors. Drop them so the
+            # dataloader/collate does not choke. Narrowed to dict-like values so
+            # a genuinely malformed model-input column (e.g. a ragged `action`)
+            # still raises loudly at `torch.tensor` below instead of being
+            # silently dropped here.
+            drop_keys.append(key)
         else:
             items_dict[key] = [x if isinstance(x, str) else torch.tensor(x) for x in items_dict[key]]
+    for key in drop_keys:
+        _warn_dropped_nontensor_column_once(key)
+        del items_dict[key]
     return items_dict
 
 
@@ -600,6 +903,33 @@ def is_valid_version(version: str) -> bool:
         return True
     except packaging.version.InvalidVersion:
         return False
+
+
+_V21_WARNED_REPOS: set[str] = set()
+_V21_FULL_MESSAGE_SHOWN: bool = False
+
+
+def _warn_v21_global_stats(repo_id: str, version: packaging.version.Version) -> None:
+    """Emit the global-stats upgrade warning, deduplicated across the process.
+
+    The first v2.0 repo triggers the full V21_MESSAGE so the user sees how to
+    convert. Subsequent unique repo_ids only get a one-liner naming the repo,
+    so a mixture with hundreds of v2.0 datasets doesn't drown the log.
+    Re-warns for the same repo_id are suppressed entirely.
+    """
+    global _V21_FULL_MESSAGE_SHOWN
+    if repo_id in _V21_WARNED_REPOS:
+        return
+    _V21_WARNED_REPOS.add(repo_id)
+    if not _V21_FULL_MESSAGE_SHOWN:
+        logging.warning(V21_MESSAGE.format(repo_id=repo_id, version=version))
+        _V21_FULL_MESSAGE_SHOWN = True
+    else:
+        logging.warning(
+            f"Dataset {repo_id} is in v{version} format (uses global stats); "
+            f"run `python src/opentau/datasets/v21/convert_dataset_v20_to_v21.py "
+            f"--repo-id={repo_id}` to upgrade. See the first v2.0 warning above for details."
+        )
 
 
 def check_version_compatibility(
@@ -632,8 +962,30 @@ def check_version_compatibility(
     )
     if v_check.major < v_current.major and enforce_breaking_major:
         raise BackwardCompatibilityError(repo_id, v_check)
-    elif v_check.minor < v_current.minor:
-        logging.warning(V21_MESSAGE.format(repo_id=repo_id, version=v_check))
+    elif v_check.major == v_current.major and v_check.minor < v_current.minor:
+        # Only the v2.0 -> v2.1 gap (same major, lower minor) needs the
+        # global-stats upgrade warning. Guarding on the major keeps a newer
+        # readable format (e.g. v3.0, which has its own per-episode stats) from
+        # tripping this v2.0-specific message.
+        _warn_v21_global_stats(repo_id, v_check)
+
+
+DEFAULT_BRANCHES = ("main", "master")
+
+
+def get_repo_branches(repo_id: str) -> list[str]:
+    """Return the branch names of a dataset repo on the Hub.
+
+    Args:
+        repo_id: Repository ID of the dataset on the Hugging Face Hub.
+
+    Returns:
+        The names of every branch ref on the repo (e.g. ``["main"]``); tags are
+        not included.
+    """
+    api = HfApi()
+    refs = api.list_repo_refs(repo_id, repo_type="dataset")
+    return [b.name for b in refs.branches]
 
 
 def get_repo_versions(repo_id: str) -> list[packaging.version.Version]:
@@ -649,17 +1001,70 @@ def get_repo_versions(repo_id: str) -> list[packaging.version.Version]:
     return repo_versions
 
 
-def get_safe_version(repo_id: str, version: str | packaging.version.Version) -> str:
-    """
-    Returns the version if available on repo or the latest compatible one.
-    Otherwise, will throw a `CompatibilityError`.
+def get_safe_version(
+    repo_id: str,
+    version: str | packaging.version.Version,
+    read_ceiling: str | packaging.version.Version = READ_CODEBASE_VERSION,
+    allow_branch_fallback: bool = False,
+) -> str:
+    """Resolve ``version`` to a concrete revision available on the repo.
+
+    Returns the requested version if the repo carries it, otherwise the latest
+    compatible one. ``read_ceiling`` is the newest format the loader can read
+    (default ``READ_CODEBASE_VERSION``): when the requested ``version`` is
+    unavailable but the repo only carries a newer-yet-still-readable format (e.g.
+    a v3.0-only dataset while the default target is v2.1), the newest such
+    version up to the ceiling is selected instead of raising
+    ``ForwardCompatibilityError``.
+
+    When the repo carries no codebase-version tag at all and
+    ``allow_branch_fallback`` is set, the repo's default branch (``main``, then
+    ``master``) is returned instead of raising ``RevisionNotFoundError`` — this
+    lets untagged Hub datasets load when the caller did not pin a revision.
+
+    Args:
+        repo_id: Repository ID of the dataset on the Hugging Face Hub.
+        version: Desired codebase version (e.g. ``"v2.1"``).
+        read_ceiling: Newest format the loader can read. Defaults to
+            ``READ_CODEBASE_VERSION``.
+        allow_branch_fallback: When True and the repo carries no version tags,
+            fall back to the ``main``/``master`` branch instead of raising. Set
+            by callers only when no explicit revision was requested.
+
+    Returns:
+        A revision usable as a Hub ``revision``: either ``f"v{version}"`` for a
+        resolved version, or a branch name (``"main"``/``"master"``) on fallback.
+
+    Raises:
+        RevisionNotFoundError: The repo has no version tags and either
+            ``allow_branch_fallback`` is False or it has no ``main``/``master``
+            branch.
+        BackwardCompatibilityError: Only older, incompatible major versions exist.
+        ForwardCompatibilityError: Only newer versions beyond the ceiling exist.
     """
     target_version = (
         packaging.version.parse(version) if not isinstance(version, packaging.version.Version) else version
     )
+    ceiling_version = (
+        packaging.version.parse(read_ceiling)
+        if not isinstance(read_ceiling, packaging.version.Version)
+        else read_ceiling
+    )
     hub_versions = get_repo_versions(repo_id)
 
     if not hub_versions:
+        # An untagged repo carries no codebase-version ref to resolve against.
+        # When the caller did not pin a revision, fall back to the repo's default
+        # branch (main, then master) so such datasets still load instead of
+        # hard-failing; an explicitly requested revision keeps the strict error.
+        if allow_branch_fallback:
+            branches = get_repo_branches(repo_id)
+            for candidate in DEFAULT_BRANCHES:
+                if candidate in branches:
+                    logging.warning(
+                        f"{repo_id} has no codebase-version tag; defaulting to the '{candidate}' branch."
+                    )
+                    return candidate
         raise RevisionNotFoundError(
             f"""Your dataset must be tagged with a codebase version.
             Assuming _version_ is the codebase_version value in the info.json, you can run this:
@@ -683,6 +1088,18 @@ def get_safe_version(repo_id: str, version: str | packaging.version.Version) -> 
         if return_version < target_version:
             logging.warning(f"Revision {version} for {repo_id} not found, using version v{return_version}")
         return f"v{return_version}"
+
+    # The requested version is absent and no same-major older format exists, but
+    # the repo may carry a newer format the loader still reads (e.g. target v2.1,
+    # repo published only as v3.0). Pick the newest such version up to the read
+    # ceiling rather than failing forward. In practice the only published formats
+    # in this window are v3.0 (read via the v3.0 path) and the v2.x minors (read
+    # via the v2.1-compatible path) — a hypothetical same-major newer minor like
+    # `v2.5` would resolve here and be read through the v2.1 path, consistent with
+    # how check_version_compatibility already treats all v2.x as v2.1-compatible.
+    readable_newer = [v for v in hub_versions if target_version < v <= ceiling_version]
+    if readable_newer:
+        return f"v{max(readable_newer)}"
 
     lower_major = [v for v in hub_versions if v.major < target_version.major]
     if lower_major:

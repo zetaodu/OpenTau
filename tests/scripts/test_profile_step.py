@@ -22,8 +22,11 @@ in ``.github/workflows/regression_test.yml``.
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
 
+from opentau.scripts import profile_step
 from opentau.scripts.profile_step import _fmt_ms
 
 
@@ -65,6 +68,16 @@ class TestFmtMs:
         # 2.5 seconds → 2500 ms
         out = _fmt_ms([2.5])
         assert "mean=2500.00ms" in out
+
+
+def test_profile_snapshots_loss_metrics_before_backward():
+    source = inspect.getsource(profile_step.profile)
+    snapshot_pos = source.find("loss_snapshot = _detach_loss_snapshot(losses, loss)")
+    backward_pos = source.find("accelerator.backward(loss)")
+
+    assert snapshot_pos >= 0
+    assert snapshot_pos < backward_pos
+    assert 'gather_for_metrics(loss_snapshot["loss"])' in source
 
 
 if __name__ == "__main__":

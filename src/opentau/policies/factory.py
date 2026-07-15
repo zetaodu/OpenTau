@@ -33,15 +33,22 @@ from opentau.configs.policies import PreTrainedConfig
 from opentau.configs.types import FeatureType
 from opentau.datasets.lerobot_dataset import LeRobotDatasetMetadata
 from opentau.datasets.utils import dataset_to_policy_features
+from opentau.policies.cosmos3.configuration_cosmos3 import Cosmos3Config
 from opentau.policies.pi0.configuration_pi0 import PI0Config
 from opentau.policies.pi05.configuration_pi05 import PI05Config
 from opentau.policies.pi05_mem.configuration_pi05 import PI05MemConfig
 from opentau.policies.pi06.configuration_pi06 import PI06Config
-from opentau.policies.pi07_paligemma.high_level_planner.configuration_pi07_high_level import (
+from opentau.policies.pi07.high_level_planner.configuration_pi07_high_level import (
     PI07HighLevelPlannerConfig,
 )
-from opentau.policies.pi07_paligemma.low_level_planner.configuration_pi07_low_level import (
-    PI07lowlevelPlannerConfig,
+from opentau.policies.pi07.low_level.configuration_pi07_low_level import (
+    PI07LowLevelConfig,
+)
+from opentau.policies.pi07_paligemma.high_level_planner.configuration_pi07_high_level import (
+    PI07HighLevelPlannerConfig as PI07PaligemmaHighLevelPlannerConfig,
+)
+from opentau.policies.pi07_paligemma.low_level.configuration_pi07_low_level import (
+    PI07PaligemmaLowLevelConfig,
 )
 from opentau.policies.pretrained import PreTrainedPolicy
 from opentau.policies.value.configuration_value import ValueConfig
@@ -87,16 +94,32 @@ def get_policy_class(name: str) -> type[PreTrainedPolicy]:
         return PI06Policy
     elif name == "pi07_paligemma_high_level_planner":
         from opentau.policies.pi07_paligemma.high_level_planner.modeling_pi07_high_level import (
+            PI07HighLevelPlannerPolicy as PI07PaligemmaHighLevelPlannerPolicy,
+        )
+
+        return PI07PaligemmaHighLevelPlannerPolicy
+    elif name == "pi07_paligemma_low_level":
+        from opentau.policies.pi07_paligemma.low_level.modeling_pi07_low_level import (
+            PI07PaligemmaLowLevelPolicy,
+        )
+
+        return PI07PaligemmaLowLevelPolicy
+    elif name == "pi07_high_level":
+        from opentau.policies.pi07.high_level_planner.modeling_pi07_high_level import (
             PI07HighLevelPlannerPolicy,
         )
 
         return PI07HighLevelPlannerPolicy
-    elif name == "pi07_paligemma_low_level_planner":
-        from opentau.policies.pi07_paligemma.low_level_planner.modeling_pi07_low_level import (
-            PI07LowLevelPlannerPolicy,
+    elif name == "pi07_low_level":
+        from opentau.policies.pi07.low_level.modeling_pi07_low_level import (
+            PI07LowLevelPolicy,
         )
 
-        return PI07LowLevelPlannerPolicy
+        return PI07LowLevelPolicy
+    elif name == "cosmos3":
+        from opentau.policies.cosmos3.modeling_cosmos3 import Cosmos3Policy
+
+        return Cosmos3Policy
     elif name == "value":
         from opentau.policies.value.modeling_value import ValueFunction
 
@@ -135,9 +158,15 @@ def make_policy_config(policy_type: str, **kwargs) -> PreTrainedConfig:
     elif policy_type == "pi06":
         return PI06Config(**kwargs)
     elif policy_type == "pi07_paligemma_high_level_planner":
+        return PI07PaligemmaHighLevelPlannerConfig(**kwargs)
+    elif policy_type == "pi07_paligemma_low_level":
+        return PI07PaligemmaLowLevelConfig(**kwargs)
+    elif policy_type == "pi07_high_level":
         return PI07HighLevelPlannerConfig(**kwargs)
-    elif policy_type == "pi07_paligemma_low_level_planner":
-        return PI07lowlevelPlannerConfig(**kwargs)
+    elif policy_type == "pi07_low_level":
+        return PI07LowLevelConfig(**kwargs)
+    elif policy_type == "cosmos3":
+        return Cosmos3Config(**kwargs)
     elif policy_type == "value":
         return ValueConfig(**kwargs)
     else:
@@ -193,17 +222,67 @@ def make_policy(
     policy_cls = get_policy_class(cfg.type)
 
     kwargs = {}
+    # Per-NORM-HEAD stats; one entry per row of the policy's stacked
+    # Normalize/Unnormalize buffer. Built from the mixture's pooled
+    # `(robot_type, control_mode)` aggregation when available, else from a
+    # single dataset, else from caller-supplied opaque stats.
+    per_norm_key_stats: list[dict[str, dict[str, np.ndarray]]] | None = None
+    norm_keys: list[str] | None = None
+    dataset_to_norm_index: dict[str, int] | None = None
 
     if ds_meta is not None:
         features = dataset_to_policy_features(ds_meta.features)
-        kwargs["dataset_stats"] = ds_meta.stats
+        # `DatasetMixtureMetadata` (new attrs) provides per-norm-head stats
+        # already pooled across datasets sharing a (robot_type, control_mode).
+        # A bare `LeRobotDatasetMetadata` exposes only `.stats`; treat it as
+        # a singleton head, deriving the key from its info.
+        if hasattr(ds_meta, "per_norm_key_stats") and hasattr(ds_meta, "norm_keys"):
+            per_norm_key_stats = list(ds_meta.per_norm_key_stats)
+            norm_keys = list(ds_meta.norm_keys)
+            dataset_to_norm_index = dict(ds_meta.dataset_to_norm_index)
+        else:
+            # Inline import keeps `make_policy` from pulling
+            # `dataset_mixture` (and transitively LeRobot) at module load.
+            from opentau.datasets.dataset_mixture import compute_norm_key
+
+            repo_id = getattr(ds_meta, "repo_id", "default")
+            info = getattr(ds_meta, "info", {}) or {}
+            norm_key, _ = compute_norm_key(info.get("robot_type"), info.get("control_mode"), repo_id)
+            per_norm_key_stats = [ds_meta.stats]
+            norm_keys = [norm_key]
+            dataset_to_norm_index = {repo_id: 0}
 
     if not features_already_set:
         cfg.output_features = {key: ft for key, ft in features.items() if ft.type is FeatureType.ACTION}
         cfg.input_features = {key: ft for key, ft in features.items() if key not in cfg.output_features}
 
     if stats is not None:
-        kwargs["dataset_stats"] = stats
+        # External opaque stats override. Accept either a single
+        # dict-of-features (wrapped into a singleton list) or an
+        # already-listed per-norm-head sequence. We leave `dataset_to_norm_index`
+        # as None here — the caller passed stats without identity context,
+        # so we can't synthesize a dataset_repo_id -> row mapping; inference
+        # must use `dataset_index` or `dataset_names` directly.
+        if isinstance(stats, dict):
+            per_norm_key_stats = [stats]
+            norm_keys = norm_keys or ["external"]
+        else:
+            per_norm_key_stats = list(stats)
+            norm_keys = norm_keys or [f"external_{i}" for i in range(len(per_norm_key_stats))]
+
+    if per_norm_key_stats is not None:
+        # The Normalize / Unnormalize kwargs are named `per_dataset_stats` /
+        # `dataset_names` for back-compat — the values are now per-norm-head.
+        kwargs["per_dataset_stats"] = per_norm_key_stats
+        kwargs["dataset_names"] = norm_keys
+        # Persist into the policy config so the checkpoint round-trip
+        # preserves identity:
+        #   - `dataset_names` = the norm-head identifiers (one per buffer row)
+        #   - `dataset_to_norm_index` = training dataset name -> row, so
+        #     inference can resolve a `dataset_repo_id` even when multiple
+        #     datasets share a head.
+        cfg.dataset_names = list(norm_keys)
+        cfg.dataset_to_norm_index = dict(dataset_to_norm_index) if dataset_to_norm_index is not None else None
 
     if execution_target is not None:
         kwargs["execution_target"] = execution_target
@@ -220,6 +299,28 @@ def make_policy(
         policy = policy_cls(**kwargs)
 
     assert isinstance(policy, nn.Module)
+
+    # If the checkpoint was saved with save_normalization_stats=False the
+    # buffers loaded back as +inf — repopulate from the caller's stats if we
+    # have them, otherwise raise a clear error rather than letting the first
+    # forward fail mid-step.
+    if cfg.pretrained_path and per_norm_key_stats is not None:
+        # Repopulate normalization buffers ONLY when the checkpoint carried no
+        # stats (buffers are still the +inf sentinel — the
+        # `save_normalization_stats=False` round-trip). When the checkpoint's
+        # stats loaded cleanly (`skip_normalization_weights=False`) or were
+        # freshly built from the current mixture
+        # (`skip_normalization_weights=True`, which strips the saved buffers and
+        # keeps the per_dataset_stats-initialised ones), keep them as-is.
+        # Unconditionally injecting here clobbered a deliberately-loaded
+        # checkpoint normalization, which made `skip_normalization_weights=False`
+        # a silent no-op for mixture fine-tunes.
+        if policy._norm_buffers_have_inf():
+            policy._inject_stats(per_norm_key_stats, dataset_names=norm_keys)
+        else:
+            policy._check_norm_stats_loaded()
+    elif cfg.pretrained_path:
+        policy._check_norm_stats_loaded()
 
     # policy = torch.compile(policy, mode="reduce-overhead")
 

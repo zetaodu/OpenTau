@@ -53,11 +53,16 @@ Functions:
     pad_vector: Pads the last dimension of a vector to a target size with zeros.
 
 Example:
-    Create a dataset mixture with two datasets:
+    Create a dataset mixture with two datasets resampled to a shared 30 Hz:
         >>> datasets = [dataset1, dataset2]
         >>> weights = [0.7, 0.3]  # 70% from dataset1, 30% from dataset2
         >>> mixture = WeightedDatasetMixture(cfg, datasets, weights, action_freq=30.0)
         >>> dataloader = mixture.get_dataloader()
+
+    Mixed-frequency mixture (no resampling) — each dataset is sampled at its
+    own native fps, so a single batch can contain samples drawn at different
+    rates:
+        >>> mixture = WeightedDatasetMixture(cfg, datasets, weights, action_freq=None)
 """
 
 import functools
@@ -72,7 +77,61 @@ from torch.utils.data import ConcatDataset, DataLoader, Dataset, Sampler
 from opentau.configs.train import TrainPipelineConfig
 from opentau.datasets.compute_stats import aggregate_stats
 from opentau.datasets.lerobot_dataset import BaseDataset, DatasetMetadata
-from opentau.datasets.standard_data_format_mapping import DATA_FEATURES_NAME_MAPPING
+from opentau.datasets.standard_data_format_mapping import DATA_FEATURES_NAME_MAPPING, feature_mapping_key
+
+
+class _TaggedDataset(Dataset):
+    """Wraps a ``BaseDataset`` so every sample carries its norm-head identity.
+
+    The wrapped sample dict gains two keys:
+
+      - ``"dataset_repo_id"``: ``str`` — the deduplicated mixture-level name
+        (matches an entry in ``DatasetMixtureMetadata.dataset_names``).
+        Default PyTorch collate batches a per-sample ``str`` into a
+        ``list[str]`` of length B.
+      - ``"dataset_index"``: ``torch.long`` scalar — the policy's
+        **norm-head row** for this dataset (i.e.
+        ``DatasetMixtureMetadata.dataset_to_norm_index[dataset_repo_id]``).
+        Default collate stacks into a ``(B,)`` long tensor. Note: the field
+        name is retained for back-compat, but the value indexes the
+        norm-head axis, not the per-dataset enumerate axis — two datasets
+        sharing a ``(robot_type, control_mode)`` get the same value here.
+
+    Policies read either key via ``PreTrainedPolicy._resolve_dataset_index``
+    and route per-sample into the stacked Normalize/Unnormalize buffers.
+    The training path always uses ``dataset_index`` (immune to the
+    optional-key dropout that ``robot_type`` / ``control_mode`` undergo);
+    inference can additionally supply ``dataset_repo_id`` or
+    ``(robot_type, control_mode)``.
+
+    The wrapper exposes the underlying dataset's ``.meta`` so callers of
+    ``WeightedDatasetMixture`` (e.g. metadata validation, per-dataset val
+    loaders) keep working unchanged. ``len`` delegates as well.
+    """
+
+    def __init__(self, base: Dataset, dataset_repo_id: str, dataset_index: int):
+        self._base = base
+        self._dataset_repo_id = dataset_repo_id
+        # Pre-build the scalar long tensor once so __getitem__ doesn't
+        # allocate per call.
+        self._dataset_index_tensor = torch.tensor(int(dataset_index), dtype=torch.long)
+        # Preserve `.meta` so `WeightedDatasetMixture.__init__`'s validation
+        # (`hasattr(ds, "meta") and ds.meta is not None`) still works after
+        # wrapping. `Subset` / `random_split` produce wrappers without a
+        # `.meta`, so look one level deeper if needed.
+        meta = getattr(base, "meta", None)
+        if meta is None and hasattr(base, "dataset"):
+            meta = getattr(base.dataset, "meta", None)
+        self.meta = meta
+
+    def __len__(self) -> int:
+        return len(self._base)
+
+    def __getitem__(self, idx):
+        item = self._base[idx]
+        item["dataset_repo_id"] = self._dataset_repo_id
+        item["dataset_index"] = self._dataset_index_tensor
+        return item
 
 
 def pad_vector(vector: np.ndarray, new_dim: int) -> np.ndarray:
@@ -96,6 +155,58 @@ def pad_vector(vector: np.ndarray, new_dim: int) -> np.ndarray:
     return new_vector
 
 
+# Case-insensitive sentinels that mean "no usable label" when resolving
+# the (robot_type, control_mode) norm key:
+#   - None: field absent from info.json.
+#   - "" / whitespace-only: explicit clear via `DatasetConfig.{robot_type,control_mode}=""`.
+#   - "unknown" (any casing): the `LeRobotDatasetMetadata.control_mode`
+#     default for missing `info.json["control_mode"]`, and a common stand-in
+#     for missing `info.json["robot_type"]` — not an explicit user-supplied tag.
+# Both fields share the same sentinel set so a dataset labeled
+# `robot_type="unknown"` doesn't silently anchor a `"unknown::<mode>"` head
+# that pools across unrelated embodiments.
+_NORM_KEY_MISSING_VALUES: frozenset[str] = frozenset({"unknown"})
+
+
+def compute_norm_key(
+    robot_type: str | None, control_mode: str | None, fallback_name: str
+) -> tuple[str, bool]:
+    """Compute the normalization-head key for a dataset.
+
+    Datasets that share the same `(robot_type, control_mode)` are
+    expected to share normalization stats because they share the units,
+    axis count, and physical ranges of the proprio / action vectors.
+    When either tag is missing, fall back to keying by the dataset's own
+    name so the dataset still gets a head — it just won't share one with
+    anything else.
+
+    A value is treated as missing when it is `None`, empty after
+    `strip()`, or matches `"unknown"` case-insensitively (the sentinel
+    that `LeRobotDatasetMetadata.control_mode` returns when
+    `info.json["control_mode"]` is absent — and the typical stand-in for
+    missing `robot_type`).
+
+    Args:
+        robot_type: From `meta.info["robot_type"]` (after overrides).
+        control_mode: From `meta.info["control_mode"]` (after overrides).
+        fallback_name: The dataset's deduplicated mixture-level name,
+            used as the head key when fallback fires.
+
+    Returns:
+        A `(norm_key, fallback_fired)` pair. `norm_key` is
+        `"<robot_type>::<control_mode>"` (preserving the original casing
+        of each tag) on the happy path and `fallback_name` otherwise;
+        `fallback_fired` is True iff the fallback path was taken.
+    """
+    rt = (robot_type or "").strip()
+    cm = (control_mode or "").strip()
+    if not rt or not cm:
+        return fallback_name, True
+    if rt.casefold() in _NORM_KEY_MISSING_VALUES or cm.casefold() in _NORM_KEY_MISSING_VALUES:
+        return fallback_name, True
+    return f"{rt}::{cm}", False
+
+
 def _apply_data_feature_name_mapping_overrides(
     worker_id: int, mapping_overrides: dict[str, dict[str, str]]
 ) -> None:
@@ -109,24 +220,282 @@ def _apply_data_feature_name_mapping_overrides(
 
 
 class DatasetMixtureMetadata:
-    """A class to hold metadata for a mixture of datasets.
+    """Per-(robot_type, control_mode) normalization metadata for a mixture.
 
-    This is used to aggregate metadata from multiple datasets into a single object.
+    Each underlying dataset's stats are normalised into the standard data
+    format (feature renaming, state/action padding to ``cfg.max_state_dim`` /
+    ``cfg.max_action_dim``, missing-camera zero placeholders). Datasets
+    sharing the same ``(robot_type, control_mode)`` are then grouped into a
+    single **norm head** whose stats are sample-count-pooled via
+    :func:`~opentau.datasets.compute_stats.aggregate_stats`. The policy's
+    ``Normalize`` / ``Unnormalize`` layers stack one row per norm head and
+    use a per-sample index (chosen via ``dataset_to_norm_index``) to select
+    the right row.
+
+    Datasets whose ``(robot_type, control_mode)`` pair is missing — empty,
+    ``None``, whitespace, or the ``"unknown"`` sentinel — fall back to
+    keying by the dataset's own deduplicated mixture name, giving them a
+    private head. See :func:`compute_norm_key`.
+
+    Attributes:
+        per_dataset_stats: One entry per underlying dataset, parallel to
+            ``dataset_names``. Used by ``aggregated_action_stats()`` and
+            kept for diagnostic / back-compat consumers.
+        dataset_names: Ordered deduplicated mixture-level names (matches
+            ``WeightedDatasetMixture._make_dataset_names`` output).
+        dataset_name_to_index: ``{name: i}`` reverse lookup over
+            ``dataset_names`` (per-dataset axis, NOT the norm-head axis).
+        per_norm_key_stats: One entry per unique norm head, parallel to
+            ``norm_keys``. This is what the policy's stacked
+            Normalize / Unnormalize buffers consume.
+        norm_keys: Ordered deduplicated norm-head identifiers
+            (``"<robot_type>::<control_mode>"`` or fallback dataset name).
+        norm_key_to_index: ``{norm_key: row}`` reverse lookup over
+            ``norm_keys`` — the norm-head axis on the policy.
+        dataset_to_norm_index: ``{dataset_name: norm_head_row}`` —
+            the per-sample mapping consumed by ``_TaggedDataset`` at
+            training time and by the policy at inference.
+        norm_key_to_dataset_names: ``{norm_key: [dataset_name, ...]}`` —
+            operator diagnostic showing which datasets share each head.
     """
 
     def __init__(
-        self, cfg: TrainPipelineConfig, metadatas: List[DatasetMetadata], dataset_weights: List[float]
+        self,
+        cfg: TrainPipelineConfig,
+        metadatas: List[DatasetMetadata],
+        dataset_weights: List[float],
+        dataset_names: List[str] | None = None,
+        name_maps: List[dict[str, str] | None] | None = None,
     ):
         self.cfg = cfg
+        self._dataset_weights = list(dataset_weights)
+
+        # Per-entry feature-name mappings (aligned with `metadatas`). When an
+        # entry is None, resolution falls back to the global registry — which
+        # is ambiguous when two entries share a repo_id and control_mode, so
+        # WeightedDatasetMixture passes each dataset's own instance mapping.
+        if name_maps is None:
+            name_maps = [None] * len(metadatas)
+
+        def _entry_name_map(m: DatasetMetadata, own: dict[str, str] | None) -> dict[str, str]:
+            if own is not None:
+                return own
+            key = feature_mapping_key(m.repo_id, getattr(m, "info", {}).get("control_mode"))
+            return DATA_FEATURES_NAME_MAPPING[key if key in DATA_FEATURES_NAME_MAPPING else m.repo_id]
+
+        # Snapshot raw state / action dims BEFORE `_to_standard_data_format`
+        # pads the standardized stats. Used to surface incompatible-dim
+        # configurations (two datasets sharing a (robot_type, control_mode)
+        # but with mismatched proprio / action widths). Done up front because
+        # the standardize loop below clobbers `metadata.stats`.
+        raw_dims: list[tuple[int, int]] = []
+        for m, own_map in zip(metadatas, name_maps, strict=True):
+            name_map = _entry_name_map(m, own_map)
+            raw_dims.append(
+                (
+                    int(m.stats[name_map["state"]]["mean"].shape[-1]),
+                    int(m.stats[name_map["actions"]]["mean"].shape[-1]),
+                )
+            )
 
         # convert each metadata stats to the standard data format
-        for metadata in metadatas:
-            metadata.stats = self._to_standard_data_format(metadata.repo_id, metadata.stats)
+        for metadata, own_map in zip(metadatas, name_maps, strict=True):
+            metadata.stats = self._to_standard_data_format(
+                metadata.repo_id,
+                metadata.stats,
+                getattr(metadata, "info", {}).get("control_mode"),
+                name_map=own_map,
+            )
 
-        self.stats = aggregate_stats([metadata.stats for metadata in metadatas], weights=dataset_weights)
+        # Per-dataset stats kept for diagnostic / back-compat consumers
+        # (e.g. `aggregated_action_stats` for the BPE codec).
+        self.per_dataset_stats: list[dict[str, dict[str, np.ndarray]]] = [m.stats for m in metadatas]
+
+        # Names default to repo_id when WeightedDatasetMixture didn't supply
+        # deduplicated names (e.g. tests that instantiate the metadata
+        # directly). Duplicates would break the str -> index mapping; surface
+        # them rather than silently keeping the last one.
+        if dataset_names is None:
+            dataset_names = [m.repo_id for m in metadatas]
+        if len(dataset_names) != len(metadatas):
+            raise ValueError(f"dataset_names ({len(dataset_names)}) must match metadatas ({len(metadatas)}).")
+        if len(set(dataset_names)) != len(dataset_names):
+            dups = [n for n in dataset_names if dataset_names.count(n) > 1]
+            raise ValueError(
+                f"dataset_names must be unique; got duplicates {sorted(set(dups))}. "
+                "Use WeightedDatasetMixture's `_make_dataset_names` which appends "
+                "`#N` suffixes for repeated repo ids."
+            )
+        self.dataset_names: list[str] = list(dataset_names)
+        self.dataset_name_to_index: dict[str, int] = {n: i for i, n in enumerate(self.dataset_names)}
+
+        # Compute per-dataset norm keys and group into norm heads.
+        (
+            self.norm_keys,
+            self.per_norm_key_stats,
+            self.norm_key_to_index,
+            self.dataset_to_norm_index,
+            self.norm_key_to_dataset_names,
+        ) = self._build_norm_heads(metadatas, raw_dims)
+
+    def _build_norm_heads(
+        self,
+        metadatas: List[DatasetMetadata],
+        raw_dims: list[tuple[int, int]],
+    ) -> tuple[
+        list[str],
+        list[dict[str, dict[str, np.ndarray]]],
+        dict[str, int],
+        dict[str, int],
+        dict[str, list[str]],
+    ]:
+        """Aggregate per-dataset stats into per-(robot_type, control_mode) heads.
+
+        See the class docstring for the full contract on the returned
+        structures.
+        """
+        per_dataset_norm_keys: list[str] = []
+        fallback_dataset_names: list[str] = []
+        for ds_name, meta in zip(self.dataset_names, metadatas, strict=True):
+            info = getattr(meta, "info", {}) or {}
+            key, fallback_fired = compute_norm_key(info.get("robot_type"), info.get("control_mode"), ds_name)
+            per_dataset_norm_keys.append(key)
+            if fallback_fired:
+                fallback_dataset_names.append(ds_name)
+
+        # Insertion-order-preserving dedup; one head per unique key.
+        norm_keys: list[str] = list(dict.fromkeys(per_dataset_norm_keys))
+        norm_key_to_index: dict[str, int] = {k: i for i, k in enumerate(norm_keys)}
+        dataset_to_norm_index: dict[str, int] = {
+            ds_name: norm_key_to_index[k]
+            for ds_name, k in zip(self.dataset_names, per_dataset_norm_keys, strict=True)
+        }
+        norm_key_to_dataset_names: dict[str, list[str]] = {k: [] for k in norm_keys}
+        for ds_name, k in zip(self.dataset_names, per_dataset_norm_keys, strict=True):
+            norm_key_to_dataset_names[k].append(ds_name)
+
+        # Dimensional incompatibility check: two datasets sharing a
+        # non-fallback (robot_type, control_mode) pair MUST have the same
+        # raw state and action widths. Fallback-keyed groups are singletons
+        # by construction (each fallback dataset is its own norm key) so
+        # they cannot trip this check.
+        for k in norm_keys:
+            member_indices = [i for i, dnk in enumerate(per_dataset_norm_keys) if dnk == k]
+            if len(member_indices) <= 1:
+                continue
+            # Fallback rows are singletons (a fallback key == the unique
+            # dataset name), so a key with >1 member is necessarily a real
+            # (robot_type, control_mode) pair.
+            unique_dims = {raw_dims[i] for i in member_indices}
+            if len(unique_dims) > 1:
+                offenders = [
+                    f"{self.dataset_names[i]} (state_dim={raw_dims[i][0]}, action_dim={raw_dims[i][1]})"
+                    for i in member_indices
+                ]
+                raise ValueError(
+                    f"Datasets sharing norm key {k!r} have incompatible raw "
+                    "(pre-padding) state/action dims, so their normalization "
+                    "stats cannot be pooled. Override `DatasetConfig.robot_type` "
+                    "or `DatasetConfig.control_mode` to split them into "
+                    f"distinct heads. Offenders: {offenders}"
+                )
+
+        # Per-norm-head stats. Singletons reuse the dataset's standardized
+        # stats verbatim; multi-member groups go through
+        # `aggregate_stats` weighted by each contributor's `info["total_frames"]`
+        # (true sample-count pooling — passing `weights=` replaces the
+        # internal `count` field, so we use total_frames rather than the
+        # mixture sampling weights, which would conflate distributional
+        # pooling with training-time prevalence).
+        per_norm_key_stats: list[dict[str, dict[str, np.ndarray]]] = []
+        for k in norm_keys:
+            member_indices = [i for i, dnk in enumerate(per_dataset_norm_keys) if dnk == k]
+            if len(member_indices) == 1:
+                per_norm_key_stats.append(self.per_dataset_stats[member_indices[0]])
+                continue
+            member_stats = [self.per_dataset_stats[i] for i in member_indices]
+            member_weights = [
+                float(getattr(metadatas[i], "info", {}).get("total_frames", 1) or 1) for i in member_indices
+            ]
+            per_norm_key_stats.append(aggregate_stats(member_stats, weights=member_weights))
+
+        # One aggregated warning for fallback datasets, capped at 10 names
+        # so a 30-dataset mixture without tags doesn't spam the log.
+        if fallback_dataset_names:
+            shown = fallback_dataset_names[:10]
+            suffix = (
+                f", ... and {len(fallback_dataset_names) - 10} more"
+                if len(fallback_dataset_names) > 10
+                else ""
+            )
+            logging.warning(
+                "DatasetMixtureMetadata: %d dataset(s) lack a usable "
+                "(robot_type, control_mode) pair; falling back to "
+                "dataset-name keying for their normalization heads. "
+                "Set DatasetConfig.robot_type / control_mode (or fix "
+                "info.json) to enable cross-dataset stat sharing. "
+                "Fallback datasets: %s%s",
+                len(fallback_dataset_names),
+                shown,
+                suffix,
+            )
+
+        # Operator diagnostic: log {norm_key: [dataset_repo_ids]} so the
+        # train log shows exactly which datasets share each head.
+        summary_lines = [
+            f"Norm-head aggregation: {len(norm_keys)} heads over {len(self.dataset_names)} datasets."
+        ]
+        for k in sorted(norm_keys):
+            ds_list = norm_key_to_dataset_names[k]
+            shown_ds = ds_list[:10]
+            ds_suffix = f", ... and {len(ds_list) - 10} more" if len(ds_list) > 10 else ""
+            summary_lines.append(f"  - {k}: {shown_ds}{ds_suffix}")
+        logging.info("\n".join(summary_lines))
+
+        return (
+            norm_keys,
+            per_norm_key_stats,
+            norm_key_to_index,
+            dataset_to_norm_index,
+            norm_key_to_dataset_names,
+        )
+
+    def aggregated_action_stats(self) -> dict[str, np.ndarray]:
+        """Single mixture-wide action stats (mean/std/min/max/count).
+
+        Backwards-compat helper for the rare consumers that genuinely need a
+        single set of action stats across the whole mixture — currently only
+        ``fit_fast_tokenizer.py``, which fits one BPE codec over a global
+        action range. Most callers should consume ``per_dataset_stats`` /
+        ``dataset_names`` directly.
+        """
+        # Co-iterate stats and weights so a non-trailing dataset lacking
+        # ``actions`` keeps the weight alignment correct. Slicing
+        # ``self._dataset_weights[:N]`` would silently misalign if e.g.
+        # `per_dataset_stats[1]` lacked actions — the BPE codec would then
+        # fit a weighted mean using dataset 0's weight applied to dataset 2's
+        # action distribution.
+        filtered: list[tuple[dict[str, np.ndarray], float]] = [
+            ({"actions": s["actions"]}, w)
+            for s, w in zip(self.per_dataset_stats, self._dataset_weights, strict=True)
+            if "actions" in s
+        ]
+        if not filtered:
+            raise ValueError(
+                "No dataset in the mixture exposes 'actions' stats; aggregated_action_stats() is undefined."
+            )
+        agg = aggregate_stats(
+            [s for s, _ in filtered],
+            weights=[w for _, w in filtered],
+        )
+        return agg["actions"]
 
     def _to_standard_data_format(
-        self, repo_id: str, stats: dict[str, dict[str, np.ndarray]]
+        self,
+        repo_id: str,
+        stats: dict[str, dict[str, np.ndarray]],
+        control_mode: str | None = None,
+        name_map: dict[str, str] | None = None,
     ) -> dict[str, dict[str, np.ndarray]]:
         """Convert statistics to the standard data format.
 
@@ -136,6 +505,13 @@ class DatasetMixtureMetadata:
         Args:
             repo_id: Repository ID used to look up feature name mapping.
             stats: Statistics dictionary with dataset-specific feature names.
+            control_mode: Control mode used (with ``repo_id``) to resolve the
+                feature-name mapping, so dual-split entries (joint vs ee) pick
+                their own action column. ``None`` falls back to the plain
+                ``repo_id`` entry.
+            name_map: This entry's own feature-name mapping. When provided it
+                wins over the registry lookup — the registry is ambiguous when
+                two mixture entries share a ``repo_id`` and ``control_mode``.
 
         Returns:
             Statistics dictionary with standard feature names and padded vectors.
@@ -144,8 +520,13 @@ class DatasetMixtureMetadata:
             KeyError: If a required feature is missing from stats or if required
                 statistics (mean, std, min, max) are missing.
         """
-        name_map = DATA_FEATURES_NAME_MAPPING[repo_id]
-        features_without_stats = ["prompt", "response", "advantage"]
+        if name_map is None:
+            key = feature_mapping_key(repo_id, control_mode)
+            name_map = DATA_FEATURES_NAME_MAPPING[key if key in DATA_FEATURES_NAME_MAPPING else repo_id]
+        # `mistake`/`success` are optional-metadata roles, not normalization
+        # features — their columns may have stats on disk, but they must not
+        # enter the standardized stats schema.
+        features_without_stats = ["prompt", "response", "advantage", "mistake", "success"]
 
         standard_stats = {}
         for new_key, key in name_map.items():
@@ -177,15 +558,20 @@ class DatasetMixtureMetadata:
         for cam_idx in range(self.cfg.num_cams):
             if f"camera{cam_idx}" in standard_stats:
                 continue
-            standard_stats[f"camera{cam_idx}"] = {
+            cam_stats: dict[str, np.ndarray] = {
                 "min": np.zeros((3, 1, 1), dtype=np.float32),
                 "max": np.ones((3, 1, 1), dtype=np.float32),
                 "mean": np.zeros((3, 1, 1), dtype=np.float32),
                 "std": np.zeros((3, 1, 1), dtype=np.float32),
-                "count": np.array(
-                    standard_stats["state"]["count"]
-                ),  # create a copy in case this gets modified
             }
+            # `count` is only present in v2.1+ stats; LeRobot v2.0-format
+            # datasets carry only mean/std/min/max. Mirror it from the state stats when
+            # available — the empty-camera placeholder doesn't actually
+            # need a meaningful count, but downstream code that asserts
+            # the field's presence shouldn't crash. Issue #264.
+            if "count" in standard_stats.get("state", {}):
+                cam_stats["count"] = np.array(standard_stats["state"]["count"])
+            standard_stats[f"camera{cam_idx}"] = cam_stats
 
         # check for missing keys
         for data in standard_stats:
@@ -194,6 +580,28 @@ class DatasetMixtureMetadata:
                 raise KeyError(
                     f"The dataset {repo_id} is missing required statistics: {', '.join(sorted(missing_keys))}"
                 )
+
+        # Surface non-finite stats with the offending repo + dim, so that the
+        # non-finite-tolerant aggregator in `aggregate_feature_stats` doesn't
+        # silently drop a dataset's contribution. Cameras get
+        # min=0/max=1/mean=0/std=0 placeholders for missing slots, so we only
+        # check non-camera features.
+        for data in standard_stats:
+            if data.startswith("camera"):
+                continue
+            for stat_name in ("mean", "std", "min", "max"):
+                arr = np.asarray(standard_stats[data][stat_name])
+                bad = np.flatnonzero(~np.isfinite(arr.ravel()))
+                if bad.size > 0:
+                    logging.warning(
+                        "Dataset %r: non-finite values in %r.%r at flat indices %s "
+                        "(shape=%s); these dims are excluded from aggregation.",
+                        repo_id,
+                        data,
+                        stat_name,
+                        bad.tolist(),
+                        tuple(arr.shape),
+                    )
 
         return standard_stats
 
@@ -297,26 +705,6 @@ class HierarchicalSampler(Sampler[int]):
                 yield int(idx)
 
 
-class _DatasetWithIndex(Dataset):
-    """Thin wrapper that exposes the mixture component index in each sample."""
-
-    def __init__(self, dataset: BaseDataset, dataset_index: int):
-        self.dataset = dataset
-        self.dataset_index = dataset_index
-        self.meta = dataset.meta
-
-    def __len__(self) -> int:
-        return len(self.dataset)
-
-    def __getitem__(self, index: int) -> dict:
-        item = dict(self.dataset[index])
-        item["dataset_index"] = torch.tensor(self.dataset_index, dtype=torch.long)
-        return item
-
-    def __getattr__(self, name: str) -> object:
-        return getattr(self.dataset, name)
-
-
 class WeightedDatasetMixture:
     """
     A class to combine multiple PyTorch Datasets and create a DataLoader
@@ -328,7 +716,7 @@ class WeightedDatasetMixture:
         cfg: TrainPipelineConfig,
         datasets: List[BaseDataset],
         dataset_weights: List[float],
-        action_freq: float,
+        action_freq: Optional[float],
     ):
         """
         Initializes the WeightedDatasetMixture.
@@ -338,6 +726,13 @@ class WeightedDatasetMixture:
             datasets (List[Dataset]): A list of PyTorch Dataset objects.
             dataset_weights (List[float]): A list of weights corresponding to each dataset.
                                           These determine the relative sampling frequency.
+            action_freq (Optional[float]): Common action frequency (Hz) the
+                mixture's datasets are resampled to. ``None`` means no
+                resampling — each dataset is sampled at its native fps, so a
+                single batch may mix samples from sources running at different
+                rates (mixed-frequency training). Stored as informational
+                state and forwarded to downstream consumers (e.g.
+                ``BaseDataset._action_freq``); not used arithmetically here.
         """
         if not datasets:
             raise ValueError("The list of datasets cannot be empty.")
@@ -353,10 +748,47 @@ class WeightedDatasetMixture:
             )
 
         self.cfg = cfg
-        self.datasets = [_DatasetWithIndex(ds, idx) for idx, ds in enumerate(datasets)]
+        # Common resample rate (Hz); None = mixed-frequency (native fps per dataset).
+        self.action_freq: Optional[float] = action_freq
         self.dataset_weights = dataset_weights
-        self.action_freq = action_freq  # Frequency used for resampling action output
-        self.dataset_names = self._make_dataset_names(cfg, datasets)  # For logging
+        self.dataset_names = self._make_dataset_names(cfg, datasets)  # For logging + tagging
+
+        # Validate meta presence on the UN-wrapped inputs (so the error
+        # message points to the real source) before wrapping.
+        if not all(hasattr(ds, "meta") and ds.meta is not None for ds in datasets):
+            raise ValueError("All datasets must have a 'meta' attribute with valid metadata.")
+
+        # Build the norm-head mapping FIRST so `_TaggedDataset` can tag each
+        # sample with its norm-head row, not the per-dataset enumerate index.
+        # `DatasetMixtureMetadata` clobbers `metadata.stats` via
+        # `_to_standard_data_format`; this must run before any downstream
+        # consumer that reads the raw per-feature stats.
+        # Thread each dataset's instance mapping through so colliding entries
+        # (same repo_id + control_mode, different mappings) standardize their
+        # stats against their own columns. `random_split` wrappers hold the
+        # real dataset one level deeper, same as the `.meta` lookup above.
+        def _instance_name_map(ds) -> dict[str, str] | None:
+            own = getattr(ds, "_data_features_name_mapping", None)
+            if own is None and hasattr(ds, "dataset"):
+                own = getattr(ds.dataset, "_data_features_name_mapping", None)
+            return own
+
+        self.meta = DatasetMixtureMetadata(
+            cfg,
+            [ds.meta for ds in datasets],
+            dataset_weights,
+            dataset_names=self.dataset_names,
+            name_maps=[_instance_name_map(ds) for ds in datasets],
+        )
+
+        # Wrap every underlying dataset so __getitem__ injects
+        # `dataset_repo_id: str` and `dataset_index: torch.long`. The
+        # `dataset_index` value is the norm-head row index (datasets sharing
+        # a `(robot_type, control_mode)` get the same value).
+        self.datasets = [
+            _TaggedDataset(ds, name, self.meta.dataset_to_norm_index[name])
+            for ds, name in zip(datasets, self.dataset_names, strict=True)
+        ]
 
         logging.info("Initializing WeightedDatasetMixture...")
         self._log_dataset_info()
@@ -373,11 +805,6 @@ class WeightedDatasetMixture:
                 f"must match concatenated_dataset length ({len(self.concatenated_dataset)})."
             )
         logging.info("-" * 30)
-
-        # aggregate metadata
-        if not all(hasattr(ds, "meta") and ds.meta is not None for ds in datasets):
-            raise ValueError("All datasets must have a 'meta' attribute with valid metadata.")
-        self.meta = DatasetMixtureMetadata(cfg, [ds.meta for ds in datasets], dataset_weights)
 
     @staticmethod
     def _make_dataset_names(cfg: TrainPipelineConfig, datasets: List[BaseDataset]) -> List[str]:
@@ -473,11 +900,20 @@ class WeightedDatasetMixture:
         return torch.DoubleTensor(all_sample_weights)
 
     def _get_worker_name_mapping_overrides(self) -> dict[str, dict[str, str]]:
-        """Collect per-dataset mapping overrides from config for worker init."""
-        overrides = {}
+        """Collect per-dataset mapping overrides from config for worker init.
+
+        Emits both the plain ``repo_id`` key (back-compat fallback) and the
+        control-mode-aware ``repo_id::control_mode`` key, so that after a
+        ``spawn`` each worker can resolve dual-split entries (joint vs ee) to
+        their own action column instead of last-wins on ``repo_id``.
+        """
+        overrides: dict[str, dict[str, str]] = {}
         for dataset_cfg in self.cfg.dataset_mixture.datasets:
             if dataset_cfg.repo_id and dataset_cfg.data_features_name_mapping is not None:
                 overrides[dataset_cfg.repo_id] = dataset_cfg.data_features_name_mapping
+                key = feature_mapping_key(dataset_cfg.repo_id, dataset_cfg.control_mode)
+                if key != dataset_cfg.repo_id:
+                    overrides[key] = dataset_cfg.data_features_name_mapping
         return overrides
 
     def get_dataloader(self) -> DataLoader:
@@ -577,3 +1013,46 @@ class WeightedDatasetMixture:
                 worker_init_fn=worker_init_fn,
             )
         return loaders
+
+    def get_combined_val_dataloader(self) -> DataLoader | None:
+        """Create one deterministic sequential DataLoader over the whole mixture.
+
+        Unlike :meth:`get_per_dataset_dataloaders` (one loader per dataset), this
+        returns a single loader over the concatenated mixture so that, under
+        ``accelerator.prepare``, every rank's shard is full even when individual
+        validation subsets have fewer frames than ``world_size`` — the per-dataset
+        loaders leave most ranks idle on tiny subsets and stack that idle time
+        across datasets. Each sample still carries its ``dataset_index`` /
+        ``dataset_repo_id`` provenance (injected by ``_TaggedDataset``), so the
+        validation loop can disaggregate metrics per ``(dataset, control_mode)``
+        from the batch rather than relying on homogeneous per-dataset loaders.
+        ``shuffle=False`` + ``drop_last=False`` make the pass order-deterministic
+        (seed-independent) and score every sample exactly once.
+
+        Returns:
+            A single ``DataLoader`` over the mixture, or ``None`` when the mixture
+            is empty (mirrors the empty-dataset skip in
+            :meth:`get_per_dataset_dataloaders`).
+        """
+        if len(self.concatenated_dataset) == 0:
+            logging.info("Combined validation DataLoader skipped: the mixture is empty.")
+            return None
+
+        worker_name_mapping_overrides = self._get_worker_name_mapping_overrides()
+        worker_init_fn = None
+        if worker_name_mapping_overrides:
+            worker_init_fn = functools.partial(
+                _apply_data_feature_name_mapping_overrides,
+                mapping_overrides=worker_name_mapping_overrides,
+            )
+
+        return DataLoader(
+            self.concatenated_dataset,
+            batch_size=self.cfg.dataloader_batch_size,
+            shuffle=False,
+            num_workers=self.cfg.num_workers,
+            pin_memory=torch.cuda.is_available(),
+            drop_last=False,
+            prefetch_factor=self.cfg.prefetch_factor,
+            worker_init_fn=worker_init_fn,
+        )

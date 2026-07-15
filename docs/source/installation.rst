@@ -38,11 +38,11 @@ You can install OpenTau directly from PyPI using pip:
 
     pip install opentau
 
-To install with extra dependencies (e.g., ``dev``, ``trt``, ``libero``), use brackets:
+To install with extra dependencies (e.g., ``dev``, ``libero``, ``robocasa``, ``urdf``, ``trt``), use brackets:
 
 .. code-block:: bash
 
-    pip install opentau[dev,libero,trt]
+    pip install opentau[dev,libero,robocasa,urdf,trt]
 
 
 Installation with Source Code
@@ -62,17 +62,23 @@ Download the source code:
 Environment Setup
 ^^^^^^^^^^^^^^^^^
 
-We recommend using `uv <https://docs.astral.sh/uv/>`_ for fast and simple Python dependency management.
+We recommend using `uv <https://docs.astral.sh/uv/>`_ (>= 0.8.4) for fast and simple Python dependency management.
 
 1. **Install uv**
    Follow the `official uv installation instructions <https://docs.astral.sh/uv/getting-started/installation/>`_.
+   OpenTau requires **uv >= 0.8.4** because ``pyproject.toml`` uses
+   ``[tool.uv].extra-build-dependencies`` (introduced in 0.8.4) to inject
+   ``cmake`` into the PEP 517 build isolation of ``egl-probe`` (a ``libero``
+   extra dependency), so its sdist builds without a system ``cmake`` and on
+   CMake 4. Older ``uv`` is rejected via ``required-version``.
 
 2. **Install dependencies**
-   Sync all required dependencies. To install all extras:
+   Sync all required dependencies. To install all extras (they all
+   co-resolve into a single environment):
 
    .. code-block:: bash
 
-      uv sync
+      uv sync --all-extras
 
    To install specific extras (e.g., ``dev``, ``libero``):
 

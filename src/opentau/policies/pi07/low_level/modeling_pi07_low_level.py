@@ -15,18 +15,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""π07 Low-Level Planner: a Vision-Language-Action Flow Model for continuous
+"""π07 Low-Level Component: a Vision-Language-Action Flow Model for continuous
 action generation.
 
-The low-level planner is one half of the π07 hierarchical architecture.
-Given video observations (encoded by V-JEPA2), a language prompt, an
+The low-level component is one half of the π07 hierarchical architecture.
+Given video observations (encoded by SpaceTimeSiglip), a language prompt, an
 optional subtask response from the high-level planner, temporal
 proprioceptive state, optional subgoal images, and optional metadata, it
 produces continuous action chunks via flow matching while simultaneously
 predicting discrete (FAST) action tokens through the VLM backbone.
 
 Key differences from the base π05 policy:
-  1. V-JEPA2 video encoder replaces SigLIP, compressing each camera's
+  1. SpaceTimeSiglip video encoder replaces SigLIP, compressing each camera's
      temporal video into 256 tokens via a Perceiver cross-attention reducer.
   2. Temporal state sequences (B, T, D) are projected per-timestep into
      separate continuous tokens for the Gemma backbone.
@@ -45,28 +45,132 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F  # noqa: N812
-from einops import rearrange, repeat
+from einops import rearrange
 from torch import Tensor, nn
 from transformers import AutoProcessor, AutoTokenizer
 
 from opentau.configs.policies import PreTrainedConfig
 from opentau.configs.types import NormalizationMode
+from opentau.policies.layers import PerGroupLinear
 from opentau.policies.normalize import Normalize, Unnormalize
-from opentau.policies.pi05.paligemma_with_expert import (
-    PaliGemmaWithExpertConfig,
-    PaliGemmaWithExpertModel,
+from opentau.policies.normalize import resolve_num_datasets as _num_datasets
+from opentau.policies.outlier_utils import detect_state_action_outliers
+from opentau.policies.pi07.gemma3_with_expert import (
+    Gemma3WithExpertModel,
 )
-from opentau.policies.pi05_mem.video_encoder import VJEPA2VideoEncoder
-from opentau.policies.pi07_paligemma.low_level_planner.configuration_pi07_low_level import (
-    PI07lowlevelPlannerConfig,
+from opentau.policies.pi07.low_level.configuration_pi07_low_level import (
+    PI07LowLevelConfig,
 )
-from opentau.policies.pretrained import PreTrainedPolicy, T
+from opentau.policies.pi07.video_encoder import SpaceTimeSiglipVideoEncoder
+from opentau.policies.pretrained import PreTrainedPolicy, ProjectionRemapError, T
+from opentau.policies.utils import PerSampleLoss, ce_per_sample, flow_matching_masked_mse
 from opentau.utils.accelerate_utils import get_proc_accelerator
 from opentau.utils.utils import get_safe_dtype
 
 
 def _preferred_dtype():
     return torch.float32 if torch.onnx.is_in_onnx_export() else torch.bfloat16
+
+
+@torch.compiler.disable
+def _global_or_branch_decisions(
+    presence_locals: tuple[bool, ...],
+    any_locals: tuple[bool, ...],
+    field_names: tuple[str, ...],
+    device: torch.device,
+    sync_across_ranks: bool = True,
+) -> tuple[bool, ...]:
+    """Synchronize ``embed_prefix`` branch decisions across distributed ranks.
+
+    pi07's ``embed_prefix`` chooses Python-level branches based on whether the
+    local rank's micro-batch contains any subgoal images / response tokens /
+    metadata tokens. Each branch fires a different number of FSDP / ZeRO-3
+    all-gather collectives (one per ``embed_language_tokens`` call), so under
+    stochastic dataset drop probabilities — where one rank's batch may roll
+    "all dropped" while another rolls "some real" — the ranks would otherwise
+    take different branches and deadlock at NCCL with mismatched all-gather
+    sequence numbers.
+
+    This helper bundles two synchronizations into a *single* SUM all-reduce
+    (vs N independent 1-element MAX all-reduces before):
+
+    1. ``any_locals`` are OR-reduced across ranks. The returned ``has_*``
+       booleans drive the Python branches that fire collectives, so all
+       ranks must end up taking the same branch.
+    2. ``presence_locals`` are checked for cross-rank agreement. If any rank
+       has a field as None while another has it as a Tensor (a future
+       heterogeneous-mixture regression), this raises immediately rather
+       than letting the inner ``if has_response and response_tokens is not
+       None`` gates silently re-introduce the desync. Today every rank
+       instantiates the same ``embed_prefix`` contract, so divergence is a
+       loud bug, not normal operation.
+
+    Outside ``torch.distributed`` (single-process runs, CPU smoke tests)
+    the helper is a no-op that just returns the local ``any_locals``.
+
+    Args:
+        presence_locals: Per-field bools — ``True`` iff the local rank has a
+            non-None Tensor for that field. Checked for agreement only;
+            never returned.
+        any_locals: Per-field bools — ``True`` iff the local rank's mask has
+            any non-False entry. OR-reduced and returned. Each entry implies
+            the field is present locally (``any_locals[i] => presence_locals[i]``).
+        field_names: Human-readable field names parallel to the lists above
+            (used in the divergence error message).
+        device: Device to allocate the all-reduce buffer on; must match the
+            distributed backend (typically the policy's CUDA device).
+        sync_across_ranks: When ``True`` (training default), OR-reduce the
+            decisions across ranks. When ``False`` (threaded explicitly from the
+            independent sim-eval rollout path — ``sample_actions``), skip the
+            all-reduce and return the local decision — required because the
+            per-rank-independent eval rollouts call
+            the forward a different number of times, so a per-step collective
+            here would desync at NCCL (one rank's ALLREDUCE vs another's later
+            post-eval ALLGATHER). Safe under replicated params (DDP / ZeRO-1/2),
+            where the eval forward fires no other cross-rank collective; not
+            safe under ZeRO-3 / FSDP sharded-param eval (guarded in train.py).
+
+    Returns:
+        A tuple of OR-reduced ``has_*`` booleans, one per ``any_locals`` entry,
+        in the same order.
+
+    Raises:
+        RuntimeError: If any field's ``presence_locals`` value differs across
+            ranks. Error names the divergent field(s).
+    """
+    n = len(any_locals)
+    if not (len(presence_locals) == n and len(field_names) == n):
+        raise ValueError(
+            f"_global_or_branch_decisions: presence_locals/any_locals/field_names "
+            f"must have the same length, got "
+            f"{len(presence_locals)}/{n}/{len(field_names)}."
+        )
+    if not sync_across_ranks or not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return tuple(bool(a) for a in any_locals)
+    # One SUM all-reduce over [presence | any]: SUM lets us derive both the
+    # OR (sum > 0) for the any flags and the cross-rank-agreement check
+    # (sum == 0 or sum == world_size) for the presence flags.
+    flag = torch.tensor(
+        [int(bool(p)) for p in presence_locals] + [int(bool(a)) for a in any_locals],
+        device=device,
+        dtype=torch.int32,
+    )
+    torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.SUM)
+    world_size = torch.distributed.get_world_size()
+    counts = flag.tolist()
+    presence_counts = counts[:n]
+    any_counts = counts[n:]
+    diverged = [(name, c) for name, c in zip(field_names, presence_counts, strict=True) if 0 < c < world_size]
+    if diverged:
+        raise RuntimeError(
+            "_global_or_branch_decisions: ranks disagree on field presence "
+            "(None vs Tensor). embed_prefix assumes per-field presence is a "
+            "global property of the dataset config; if a heterogeneous-mixture "
+            "change makes this no longer true, the None-vs-Tensor inner gates "
+            "would re-introduce the FSDP / ZeRO-3 desync. Divergent fields "
+            f"(name, ranks_with_non_None / world_size={world_size}): {diverged}."
+        )
+    return tuple(c > 0 for c in any_counts)
 
 
 def create_sinusoidal_pos_embedding(
@@ -215,44 +319,76 @@ def pad_discrete_tokens(tokens: list[list[int]], max_length: int) -> tuple[np.nd
 
 
 # Policy wrapper
-class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
-    """Policy wrapper for the π07 low-level planner.
+class PI07LowLevelPolicy(PreTrainedPolicy):
+    """Policy wrapper for the π07 low-level component.
 
     Handles tokenization, normalization, observation-history buffering, and
     action queue management around the inner
-    :class:`PI07LowLevelPlannerFlowMatching` model.
+    :class:`PI07LowLevelFlowMatching` model.
     """
 
-    config_class = PI07lowlevelPlannerConfig
-    name = "pi07_low_level_planner"
+    config_class = PI07LowLevelConfig
+    name = "pi07_low_level"
+    # forward() dispatches self.model via __call__, so nn.Module.compile() takes effect.
+    supports_torch_compile = True
+
+    # Per-(robot_type, control_mode) projections live on the inner
+    # `self.model` (PerGroupLinear when `config.per_group_projection`), so their
+    # state-dict keys are `model.<proj>.weight` / `.bias`. The load path uses
+    # these to reconcile a checkpoint's projection rows with the policy's groups.
+    _PER_GROUP_PROJECTION_PREFIXES = (
+        "model.state_proj.",
+        "model.action_in_proj.",
+        "model.action_out_proj.",
+    )
 
     def __init__(
         self,
-        config: PI07lowlevelPlannerConfig,
-        dataset_stats: dict[str, dict[str, Tensor]] | None = None,
+        config: PI07LowLevelConfig,
+        per_dataset_stats: list[dict[str, dict[str, Tensor]]] | None = None,
+        dataset_names: list[str] | None = None,
     ):
         super().__init__(config)
         config.validate_features()
         self.config = config
-        self.normalize_inputs = Normalize(config.input_features, config.normalization_mapping, dataset_stats)
+        num_datasets = _num_datasets(per_dataset_stats, dataset_names, config)
+        self.normalize_inputs = Normalize(
+            config.input_features,
+            config.normalization_mapping,
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
+        )
         self.normalize_targets = Normalize(
-            config.output_features, config.normalization_mapping, dataset_stats
+            config.output_features,
+            config.normalization_mapping,
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
         )
         self.normalize_discrete_actions = Normalize(
-            config.output_features, {"ACTION": NormalizationMode.MIN_MAX}, dataset_stats
+            config.output_features,
+            {"ACTION": NormalizationMode.MIN_MAX},
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
         )
         self.unnormalize_outputs = Unnormalize(
-            config.output_features, config.normalization_mapping, dataset_stats
+            config.output_features,
+            config.normalization_mapping,
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
         )
 
-        self.language_tokenizer = AutoTokenizer.from_pretrained("google/paligemma-3b-pt-224")
+        self.language_tokenizer = AutoTokenizer.from_pretrained("google/gemma-3-4b-pt")
 
         self.discrete_action_processor = AutoProcessor.from_pretrained(
-            "physical-intelligence/fast", trust_remote_code=True
+            config.discrete_action_tokenizer_path, trust_remote_code=True
         )
         discrete_action_vocab_size = getattr(self.discrete_action_processor, "vocab_size", None)
-        self.model = PI07LowLevelPlannerFlowMatching(
-            config, discrete_action_vocab_size=discrete_action_vocab_size
+        self.model = PI07LowLevelFlowMatching(
+            config, discrete_action_vocab_size=discrete_action_vocab_size, num_datasets=num_datasets
         )
 
         self.reset()
@@ -301,6 +437,42 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
 
         acc = get_proc_accelerator()
         is_main_process = acc.is_main_process if acc else True
+        # When per-group projections are on, reconcile projection rows by group
+        # name. The checkpoint's own group ordering is its `dataset_names`; seed
+        # with the already-loaded `config.dataset_names` — which on an inference
+        # / resume round-trip *is* the checkpoint's ordering — so a transient
+        # failure of the source-config read below doesn't turn a loadable
+        # same-group checkpoint into a hard ProjectionRemapError. The explicit
+        # read still recovers the true old ordering for the continue-training
+        # path, where the passed cfg carries the *new* (superset / reordered)
+        # groups.
+        old_dataset_names: list[str] | None = None
+        if getattr(config, "per_group_projection", False):
+            seeded = getattr(config, "dataset_names", None)
+            old_dataset_names = list(seeded) if seeded else None
+            try:
+                source_config = PreTrainedConfig.from_pretrained(
+                    pretrained_name_or_path=pretrained_name_or_path,
+                    force_download=force_download,
+                    resume_download=resume_download,
+                    proxies=proxies,
+                    token=token,
+                    cache_dir=cache_dir,
+                    local_files_only=local_files_only,
+                    revision=revision,
+                )
+                old_dataset_names = getattr(source_config, "dataset_names", None) or old_dataset_names
+            except Exception as e:  # noqa: BLE001
+                if is_main_process:
+                    logging.warning(
+                        "Could not read checkpoint dataset_names for per-group projection remap "
+                        "(%s); falling back to the policy's current dataset_names ordering.",
+                        e,
+                    )
+        # Populated inside the try block when skip_normalization_weights fires;
+        # used outside the try/except to gate the inf-buffer guard so the
+        # ValueError is not swallowed by the broad except below.
+        stripped_keys: frozenset[str] = frozenset()
         try:
             if is_main_process:
                 logging.info("Loading model from: %s", pretrained_name_or_path)
@@ -348,14 +520,40 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
             if remap_count > 0 and is_main_process:
                 logging.info("Remapped %d state dict keys", remap_count)
 
+            # Promote legacy single-dataset Normalize/Unnormalize buffers from
+            # `(*feat_shape,)` to the new `(1, *feat_shape)` stacked layout so pre-PR
+            # checkpoints load via `model.load_state_dict(...)`. Always run
+            # (outside the `if remap_count > 0` block) — promotion is needed
+            # whether or not any other keys were renamed.
+            model._promote_legacy_norm_buffers_in_state_dict(remapped_state_dict)
+            # Reconcile per-(robot_type, control_mode) projection rows with this
+            # policy's groups: tile a legacy single head to all groups, name-remap
+            # an existing multi-head onto the new ordering, etc. Raises
+            # ProjectionRemapError on an irreconcilable shape; re-raised below so
+            # the broad handler does not swallow it into a warning + broken model.
+            # No-op when the policy declares no per-group projection prefixes.
+            model._remap_per_group_projection_weights_in_state_dict(remapped_state_dict, old_dataset_names)
+
+            # Strip saved normalize/unnormalize buffers when the user opted in
+            # via config.skip_normalization_weights — see PreTrainedConfig and
+            # PreTrainedPolicy._strip_normalization_buffers_from_state_dict.
+            remapped_state_dict, stripped_keys = cls._strip_normalization_buffers_from_state_dict(
+                remapped_state_dict, model.config, is_main_process=is_main_process
+            )
             missing_keys, unexpected_keys = model.load_state_dict(remapped_state_dict, strict=False)
 
-            if missing_keys and is_main_process:
-                logging.warning("Missing keys when loading state dict: %d keys", len(missing_keys))
-                for key in missing_keys[:20]:
+            # Hide deliberately-stripped buffer keys from the missing-keys
+            # warning so the noisy WARNING does not directly contradict the
+            # INFO logged just above. ``stripped_keys`` is empty when the
+            # flag is off, so this is a no-op for default loads.
+            unintended_missing = [key for key in missing_keys if key not in stripped_keys]
+
+            if unintended_missing and is_main_process:
+                logging.warning("Missing keys when loading state dict: %d keys", len(unintended_missing))
+                for key in unintended_missing[:20]:
                     logging.warning("  - %s", key)
-                if len(missing_keys) > 20:
-                    logging.warning("  ... and %d more", len(missing_keys) - 20)
+                if len(unintended_missing) > 20:
+                    logging.warning("  ... and %d more", len(unintended_missing) - 20)
 
             if unexpected_keys and is_main_process:
                 logging.warning("Unexpected keys when loading state dict: %d keys", len(unexpected_keys))
@@ -364,12 +562,22 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
                 if len(unexpected_keys) > 20:
                     logging.warning("  ... and %d more", len(unexpected_keys) - 20)
 
-            if not missing_keys and not unexpected_keys and is_main_process:
+            if not unintended_missing and not unexpected_keys and is_main_process:
                 logging.info("All keys loaded successfully!")
 
+        except ProjectionRemapError:
+            # Deliberate, fatal incompatibility (e.g. a per-group checkpoint
+            # loaded into a non-per-group policy) — must not be swallowed into a
+            # warning + silently-broken model by the broad handler below.
+            raise
         except Exception as e:
             if is_main_process:
                 logging.warning("Could not remap state dict keys: %s", e)
+
+        # Outside the try/except so the ValueError is not swallowed by the
+        # broad except above. The helper no-ops when ``stripped_keys`` is
+        # empty (flag was off or the try block bailed before the strip ran).
+        cls._assert_normalize_buffers_initialized(model, stripped_keys=stripped_keys)
 
         return model
 
@@ -382,22 +590,29 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
         fixed_state_dict = {}
 
         for key, value in state_dict.items():
+            # Accept legacy `paligemma_with_expert.*` prefixes from
+            # `pi07_paligemma` checkpoints as a warm-start path; the rest of
+            # the AdaRMS / time-mlp / patch_embedding handling below applies
+            # uniformly to both prefixes.
+            if key.startswith("paligemma_with_expert."):
+                key = key.replace("paligemma_with_expert.", "gemma3_with_expert.", 1)
+
             new_key = key
 
             if re.match(
-                r"paligemma_with_expert\.gemma_expert\.model\.layers\.\d+\.(input_layernorm|post_attention_layernorm)\.weight",
+                r"gemma3_with_expert\.gemma_expert\.model\.layers\.\d+\.(input_layernorm|post_attention_layernorm)\.weight",
                 key,
             ):
                 expert_uses_adarms = getattr(
-                    self.model.paligemma_with_expert.gemma_expert.config, "use_adarms", False
+                    self.model.gemma3_with_expert.gemma_expert.config, "use_adarms", False
                 )
                 if expert_uses_adarms:
                     logging.warning(f"Skipping layer norm key (adaRMS mismatch): {key}")
                     continue
 
-            if re.match(r"paligemma_with_expert\.gemma_expert\.model\.norm\.weight", key):
+            if re.match(r"gemma3_with_expert\.gemma_expert\.model\.norm\.weight", key):
                 expert_uses_adarms = getattr(
-                    self.model.paligemma_with_expert.gemma_expert.config, "use_adarms", False
+                    self.model.gemma3_with_expert.gemma_expert.config, "use_adarms", False
                 )
                 if expert_uses_adarms:
                     logging.warning(f"Skipping norm key (adaRMS mismatch): {key}")
@@ -419,15 +634,19 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
 
     @torch.no_grad()
     def predict_action_chunk(self, batch: dict[str, Tensor]) -> Tensor:
-        raise NotImplementedError("Currently not implemented for PI07 low-level planner")
+        raise NotImplementedError("Currently not implemented for PI07 low-level component")
 
     def _build_history_batch(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
         """Buffer the current observation and construct a temporal batch.
 
         Appends the single-frame observation from ``batch`` to internal deque
-        buffers, then assembles a batch with ``n_obs_history`` evenly-spaced
-        frames (interval = ``history_interval``).  Early in an episode, missing
-        history slots are zero-padded.
+        buffers, then assembles a batch with ``n_obs_steps`` evenly-spaced
+        frames (interval = ``history_interval``). Early in an episode the
+        buffer is partially filled, so some slots are zero-padded; the
+        returned ``"obs_history_is_pad"`` (B, T) bool tensor flags those
+        slots ``True`` so the model can mask them out of attention. Once the
+        buffer is full (typically a handful of steps in), the mask is all
+        ``False`` and the encoder uses the real history.
 
         Expected batch keys:
             - ``"state"``: (B, D) current proprioceptive state.
@@ -435,12 +654,12 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
             - ``"prompt"``: list[str] language instructions (passed through unchanged).
             - Any other metadata keys are forwarded unchanged.
 
-        Returns a new dict with ``"state"`` expanded to (B, T, D) and image keys
-        expanded to (B, T, C, H, W), where T = ``n_obs_history``.
+        Returns a new dict with ``"state"`` expanded to (B, T, D), image keys
+        expanded to (B, T, C, H, W), and a new ``"obs_history_is_pad"`` (B, T)
+        bool tensor (``True`` = padded). T = ``n_obs_steps``.
         """
-        assert self.config.n_obs_history is not None
-        n_hist: int = self.config.n_obs_history
-        interval = self.config.history_interval or 1
+        n_hist: int = self.config.n_obs_steps
+        interval = self.config.history_interval
         buf_maxlen = self.config.obs_buffer_size
 
         # initialise buffers on first call after reset()
@@ -461,6 +680,8 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
         # sample n_hist frames at the configured interval
         buf_len = len(self._state_buffer)
         missing = buf_maxlen - buf_len  # how many slots are still empty
+        bsize = batch["state"].shape[0]
+        device = batch["state"].device
 
         # Pass through all non-image, non-state keys (e.g. "prompt" and other metadata).
         temporal_batch = {key: v for key, v in batch.items() if key not in img_keys and key != "state"}
@@ -486,6 +707,21 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
                     cam_frames.append(self._obs_buffers[key][idx])
             temporal_batch[key] = torch.stack(cam_frames, dim=1)  # (B, T, C, H, W)
 
+        # Same `idx < 0` decision as the loops above: a slot is padded iff the
+        # buffer didn't have an entry to fill it. The pattern is identical
+        # for state and every camera (they share the same buffer length), so
+        # we emit one (B, T) mask. Broadcast across batch — every sample sees
+        # the same padding pattern at any given step. Without this, the
+        # encoder's None-fallback masks ALL history at inference (including
+        # genuine mid-episode frames once the buffer is full); with it, only
+        # the actually-padded start-of-episode slots get masked.
+        pad_pattern = torch.tensor(
+            [i * interval - missing < 0 for i in range(n_hist)],
+            dtype=torch.bool,
+            device=device,
+        )
+        temporal_batch["obs_history_is_pad"] = pad_pattern.unsqueeze(0).expand(bsize, n_hist)
+
         return temporal_batch
 
     @torch.no_grad()
@@ -506,7 +742,7 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
         self.eval()
 
         # Build temporal observation history if configured.
-        if self.config.n_obs_history is not None and self.config.n_obs_history > 1:
+        if self.config.n_obs_steps > 1:
             batch = self._build_history_batch(batch)
 
         if len(self._action_queue) == 0 or len(self._action_queue) <= self.config.max_delay:
@@ -521,7 +757,12 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
             delay = torch.tensor(delay, dtype=torch.long, device=batch["state"].device)
             actions = self.sample_actions(batch, noise=noise, action_prefix=action_prefix, delay=delay)
             actions = rearrange(actions, "b c d -> c b d")
-            self._action_queue.extend(actions[delay:])
+            # Execute only the first n_action_steps of the predicted chunk, then
+            # re-query with fresh observations (receding horizon). The config guard
+            # (n_action_steps < chunk_size => max_delay == 0 => delay == 0) keeps this
+            # slice in range and exactly n_action_steps long; when n_action_steps ==
+            # chunk_size it clamps to actions[delay:] (unchanged behaviour).
+            self._action_queue.extend(actions[delay : delay + self.config.n_action_steps])
             assert len(self._action_queue) == self.config.n_action_steps, (
                 f"Action queue must have {self.config.n_action_steps} actions"
             )
@@ -558,9 +799,15 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
                 f"Delay must be None or between 0 and {self.config.max_delay}"
             )
 
-        batch = self.normalize_inputs(batch)
+        dataset_index = self._resolve_dataset_index(batch)
+        batch = self.normalize_inputs(batch, dataset_index)
 
-        videos, vid_masks = self.prepare_videos(batch)
+        # `_build_history_batch` (called from `select_action` upstream) emits
+        # this; it's None when the caller skipped that step (e.g. n_obs_steps
+        # is 1, or sample_actions is invoked directly without the buffer).
+        obs_history_is_pad = batch.get("obs_history_is_pad")
+
+        videos, vid_masks = self.prepare_videos(batch, obs_history_is_pad=obs_history_is_pad)
         lang_tokens, lang_masks = self.prepare_language(batch)
         response_tokens, response_masks = self.prepare_response(batch)
         state = self.prepare_state(batch)
@@ -574,13 +821,13 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
             assert vid.ndim == 5, f"Expected 5D video tensor (B, T, C, H, W), got {vid.shape}"
         assert state.ndim == 3, f"Expected 3D state tensor (B, T, D), got {state.shape}"
 
-        if self.config.n_obs_history is not None and self.config.n_obs_history > 1:
+        if self.config.n_obs_steps > 1:
             t_dim = state.shape[1]
             if t_dim == 1:
                 logging.warning(
                     "Temporal dimension T=1: no historical frames included. "
                     "This should only happen at most %d time(s) at the start of an episode.",
-                    self.config.history_interval or 1,
+                    self.config.history_interval,
                 )
 
         if delay is None:
@@ -591,7 +838,7 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
             actions_shape = (bsize, self.config.chunk_size, self.config.max_action_dim)
             action_prefix = torch.zeros(actions_shape, dtype=lang_tokens.dtype, device=lang_tokens.device)
         else:
-            normalized = self.normalize_targets({"actions": action_prefix})["actions"]
+            normalized = self.normalize_targets({"actions": action_prefix}, dataset_index)["actions"]
             action_prefix = F.pad(
                 normalized,
                 (0, 0, 0, self.config.chunk_size - normalized.shape[1]),
@@ -612,6 +859,8 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
             metadata_masks=metadata_masks,
             response_tokens=response_tokens,
             response_masks=response_masks,
+            obs_history_is_pad=obs_history_is_pad,
+            group_index=dataset_index,
         )
 
         action_feature = self.config.action_feature
@@ -619,29 +868,45 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
         original_action_dim = action_feature.shape[0]
         actions = actions[:, :, :original_action_dim]
 
-        actions = self.unnormalize_outputs({"actions": actions})["actions"]
+        actions = self.unnormalize_outputs({"actions": actions}, dataset_index)["actions"]
 
         return actions
 
     def forward(
-        self, batch: dict[str, Tensor], noise: Tensor | None = None, time: Tensor | None = None
-    ) -> dict[str, Tensor]:
+        self,
+        batch: dict[str, Tensor],
+        noise: Tensor | None = None,
+        time: Tensor | None = None,
+        return_per_sample: bool = False,
+    ) -> dict[str, Tensor | list | PerSampleLoss]:
         """Training forward pass: normalize, prepare modalities, and compute losses.
 
         Returns a dict with ``"MSE"`` (flow-matching velocity loss) and
-        ``"CE"`` (discrete action cross-entropy loss).
+        ``"CE"`` (discrete action cross-entropy loss). When the
+        ``warn_outlier_threshold`` check finds offending dims, a non-empty
+        ``"outlier_records"`` list is also included for the training loop to log.
 
         Args:
             batch: Training batch dict with observations, actions, and prompts.
             noise: Optional pre-sampled noise tensor.
             time: Optional pre-sampled flow-matching timesteps.
+            return_per_sample: When True, also returns per-sample
+                ``MSE_per_sample``/``CE_per_sample`` (:class:`PerSampleLoss`) for the
+                validation per-(dataset, control_mode) breakdown. Scalars unchanged.
 
         Returns:
-            Dict with ``"MSE"`` and ``"CE"`` scalar loss tensors.
+            Dict with ``"MSE"`` and ``"CE"`` scalar loss tensors (plus per-sample
+            entries when ``return_per_sample`` is True).
         """
-        batch = self.normalize_inputs(batch)
-        batch["discrete_actions"] = self.normalize_discrete_actions(dict(batch))["actions"]
-        batch = self.normalize_targets(batch)
+        dataset_index = self._resolve_dataset_index(batch)
+        batch = self.normalize_inputs(batch, dataset_index)
+        batch["discrete_actions"] = self.normalize_discrete_actions(dict(batch), dataset_index)["actions"]
+        batch = self.normalize_targets(batch, dataset_index)
+
+        # Debug aid: detection is pure / collective-free (CLAUDE.md rule 5); the records are
+        # gathered to rank 0 and logged by the training loop so the warning always reaches wandb
+        # regardless of which rank held the offending sample.
+        outlier_records = detect_state_action_outliers(batch, self.config.warn_outlier_threshold)
 
         obs_history_is_pad = batch.get("obs_history_is_pad")
         if obs_history_is_pad is None:
@@ -659,7 +924,10 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
         actions = batch["actions"]
         actions_is_pad = batch.get("action_is_pad")
 
-        losses = self.model.forward(
+        # Call via __call__ (not .forward) so an in-place torch.compile of
+        # self.model (see PreTrainedPolicy.maybe_compile_for_training) is
+        # actually dispatched; a direct .forward() bypasses the compiled call.
+        losses = self.model(
             videos,
             vid_masks,
             lang_tokens,
@@ -678,12 +946,21 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
             metadata_masks=metadata_masks,
             response_tokens=response_tokens,
             response_masks=response_masks,
+            real_action_dim=batch.get("real_action_dim"),
+            group_index=dataset_index,
+            return_per_sample=return_per_sample,
         )
 
         mse_loss = losses["MSE"]
         ce_loss = losses["CE"]
 
-        return {"MSE": mse_loss, "CE": ce_loss}
+        out: dict[str, Tensor | list | PerSampleLoss] = {"MSE": mse_loss, "CE": ce_loss}
+        if return_per_sample:
+            out["MSE_per_sample"] = losses["MSE_per_sample"]
+            out["CE_per_sample"] = losses["CE_per_sample"]
+        if outlier_records:
+            out["outlier_records"] = outlier_records
+        return out
 
     def prepare_state(self, batch: dict[str, Tensor]) -> Tensor:
         """Prepares the temporal state tensor, padding or truncating to max_state_dim.
@@ -696,9 +973,9 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
         """
         state = batch["state"]  # (B, T, D) or (B, D) during inference
         if state.ndim == 2:
-            if self.config.n_obs_history is not None and self.config.n_obs_history > 1:
+            if self.config.n_obs_steps > 1:
                 raise ValueError(
-                    f"Expected 3D state tensor (B, T, D) when n_obs_history > 1, "
+                    f"Expected 3D state tensor (B, T, D) when n_obs_steps > 1, "
                     f"got shape {state.shape}. Ensure select_action() is being used."
                 )
             state = state.unsqueeze(1)  # (B, D) -> (B, 1, D)
@@ -738,14 +1015,17 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
         """Apply preprocessing to the video inputs.
 
         Each camera key now contains a video tensor of shape (B, T, C, H, W).
-        Frames are resized to 224x224 with padding. ImageNet normalization is
-        assumed to be already applied by the dataset loader.
+        Frames are resized to 224x224 with padding. The dataset loader is
+        expected to yield raw ``[0, 1]`` floats — the SpaceTime SigLIP encoder
+        rescales to ``[-1, 1]`` internally (see
+        ``video_encoder.SpaceTimeSiglipVideoEncoder.forward``), so callers
+        should NOT pre-apply ImageNet normalization.
 
         Args:
             batch: Batch of data containing video tensors.
             obs_history_is_pad: Optional bool tensor (B, T) indicating which
                 temporal frames are padded. Padded frames are zeroed out before
-                encoding so V-JEPA2 does not process clamped/repeated content.
+                encoding so SpaceTimeSiglip does not process clamped/repeated content.
 
         Returns:
             A tuple of (videos, vid_masks) lists.
@@ -768,9 +1048,9 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
         for key in present_img_keys:
             vid = batch[key]  # (B, T, C, H, W) or (B, C, H, W) during inference
             if vid.ndim == 4:
-                if self.config.n_obs_history is not None and self.config.n_obs_history > 1:
+                if self.config.n_obs_steps > 1:
                     raise ValueError(
-                        f"Expected 5D video tensor (B, T, C, H, W) when n_obs_history > 1, "
+                        f"Expected 5D video tensor (B, T, C, H, W) when n_obs_steps > 1, "
                         f"got shape {vid.shape}. Ensure select_action() is being used."
                     )
                 vid = vid.unsqueeze(1)  # (B, C, H, W) -> (B, 1, C, H, W)
@@ -839,7 +1119,7 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
         Wraps each response string as ``"Subtask: {response}, "`` and
         pads/truncates to ``response_max_length``. Uses ``add_special_tokens=False`` so
         no BOS (or other special tokens) are inserted; the prefix already encodes a
-        ``"Subtask: "`` span in :meth:`PI07LowLevelPlannerFlowMatching.embed_prefix`.
+        ``"Subtask: "`` span in :meth:`PI07LowLevelFlowMatching.embed_prefix`.
 
         Args:
             batch: Batch dict containing ``"response"`` (list of strings).
@@ -870,8 +1150,8 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
         ``camera{k}`` the corresponding batch key is ``subgoal{k}`` (the
         naming convention used by ``LeRobotDataset._emit_optional_keys``).
         If no ``subgoal{k}`` keys are present, a warning is logged and
-        zero-filled images with masks all ``False`` are returned (no subgoal
-        signal), matching a fully padded subgoal batch.
+        ``([], [])`` is returned; downstream gating in ``embed_prefix``
+        short-circuits the subgoal branch when the lists are empty.
 
         Resizes each subgoal image to 224×224 with aspect-ratio padding and
         converts the pixel range from ``[0, 1]`` to ``[-1, 1]`` as expected
@@ -908,8 +1188,11 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
 
         # Per-sample flag: True means the subgoal was dropped or absent.
         subgoal_is_pad = batch.get(
-            "subgoal_is_pad", torch.zeros(batch["state"].shape[0], dtype=torch.bool)
+            "subgoal_is_pad", torch.ones(batch["state"].shape[0], dtype=torch.bool)
         )  # (B,) bool or None
+
+        last_subgoal_img: Tensor | None = None
+        last_mask: Tensor | None = None
 
         for key in present_subgoal_img_keys:
             subgoal_img = batch[key]
@@ -931,28 +1214,37 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
 
             subgoal_images.append(subgoal_img)
             subgoal_img_masks.append(mask)
+            last_subgoal_img = subgoal_img
+            last_mask = mask
 
-        # Create image features not present in the batch
-        # as fully 0 padded images.
-        for num_empty_cameras in range(len(missing_subgoal_img_keys)):
-            if num_empty_cameras >= self.config.empty_cameras:
-                break
-            subgoal_img = torch.ones_like(subgoal_img) * -1
-            mask = torch.zeros_like(mask)
-            subgoal_images.append(subgoal_img)
-            subgoal_img_masks.append(mask)
+        # Materialize missing-camera placeholders. Filled with -1 (not 0) so
+        # they sit at the "black" end of SigLIP's [-1, 1] input range; the
+        # accompanying False mask still flags these slots as padded.
+        if last_subgoal_img is not None and last_mask is not None:
+            for num_empty_cameras in range(len(missing_subgoal_img_keys)):
+                if num_empty_cameras >= self.config.empty_cameras:
+                    break
+                subgoal_images.append(torch.ones_like(last_subgoal_img) * -1)
+                subgoal_img_masks.append(torch.zeros_like(last_mask))
 
         return subgoal_images, subgoal_img_masks
 
     def prepare_metadata(self, batch: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
-        """Tokenize episode metadata into PaliGemma token IDs.
+        """Tokenize episode metadata into Gemma 3 token IDs.
 
-        Wraps each metadata string as ``"Metadata: {meta}<eos>"`` and
-        pads/truncates to ``metadata_max_length``.
+        Wraps non-empty per-sample metadata segments into a single
+        ``"Metadata: {seg1} {seg2} ..."`` string, then pads/truncates to
+        ``metadata_max_length``. Samples with no active segments emit an
+        empty string.
 
         Args:
-            batch: Batch dict containing ``"speed"``, ``"quality"``,
-                ``"mistake"`` and their corresponding ``_is_pad`` flags.
+            batch: Batch dict that may contain any of:
+                ``"speed"``, ``"quality"``, ``"mistake"``, ``"fps"`` (numeric
+                tensors with a corresponding ``_is_pad`` bool tensor —
+                entries marked as pad are dropped), and ``"robot_type"``,
+                ``"control_mode"`` (lists of strings — empty string is the
+                pad signal, no separate ``_is_pad`` flag). Missing keys are
+                treated as fully padded.
 
         Returns:
             A tuple ``(metadata_tokens, metadata_masks)`` with shapes
@@ -960,14 +1252,30 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
         """
 
         metadata = []
+        batch_size = batch["state"].shape[0]
         # safety conditioning if metadata are not passed by sample actions
-        for speed, quality, mistake, speed_is_pad, quality_is_pad, mistake_is_pad in zip(
-            batch.get("speed", torch.zeros(batch["state"].shape[0], dtype=torch.float32)),
-            batch.get("quality", torch.zeros(batch["state"].shape[0], dtype=torch.float32)),
-            batch.get("mistake", torch.zeros(batch["state"].shape[0], dtype=torch.float32)),
-            batch.get("speed_is_pad", torch.zeros(batch["state"].shape[0], dtype=torch.bool)),
-            batch.get("quality_is_pad", torch.zeros(batch["state"].shape[0], dtype=torch.bool)),
-            batch.get("mistake_is_pad", torch.zeros(batch["state"].shape[0], dtype=torch.bool)),
+        for (
+            speed,
+            quality,
+            mistake,
+            speed_is_pad,
+            quality_is_pad,
+            mistake_is_pad,
+            robot_type,
+            control_mode,
+            fps,
+            fps_is_pad,
+        ) in zip(
+            batch.get("speed", torch.zeros(batch_size, dtype=torch.float32)),
+            batch.get("quality", torch.zeros(batch_size, dtype=torch.float32)),
+            batch.get("mistake", torch.zeros(batch_size, dtype=torch.float32)),
+            batch.get("speed_is_pad", torch.ones(batch_size, dtype=torch.bool)),
+            batch.get("quality_is_pad", torch.ones(batch_size, dtype=torch.bool)),
+            batch.get("mistake_is_pad", torch.ones(batch_size, dtype=torch.bool)),
+            batch.get("robot_type", [""] * batch_size),
+            batch.get("control_mode", [""] * batch_size),
+            batch.get("fps", torch.zeros(batch_size, dtype=torch.long)),
+            batch.get("fps_is_pad", torch.ones(batch_size, dtype=torch.bool)),
             strict=True,
         ):
             segments = []
@@ -979,6 +1287,15 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
 
             if not mistake_is_pad:
                 segments.append(f"Mistake: {str(mistake.item())}, ")
+
+            if robot_type:
+                segments.append(f"Robot: {robot_type}, ")
+
+            if not fps_is_pad:
+                segments.append(f"FPS: {str(fps.item())}, ")
+
+            if control_mode:
+                segments.append(f"Control: {control_mode}, ")
 
             metadata.append(f"Metadata: {' '.join(segments)}" if segments else "")
 
@@ -999,8 +1316,8 @@ class PI07LowLevelPlannerPolicy(PreTrainedPolicy):
 
 
 # Flow-matching model
-class PI07LowLevelPlannerFlowMatching(nn.Module):
-    """π07 Low-Level Planner: flow-matching action generation with Knowledge Insulation.
+class PI07LowLevelFlowMatching(nn.Module):
+    """π07 Low-Level Component: flow-matching action generation with Knowledge Insulation.
 
     Architecture overview::
 
@@ -1021,7 +1338,7 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
         │      │  │  │  └──────── subgoal images, ``Subgoal:`` │
         │      │  │  └────────── response, commas, state, ``State:`` │
         │      │  └──────────── language                        │
-        │      └────────────── video (V-JEPA2)                 │
+        │      └────────────── video (SpaceTimeSiglip)                 │
         └───────────────────────────────────────────────────┘
 
     The VLM processes the same prefix layout as :meth:`embed_prefix` (videos, language,
@@ -1032,45 +1349,76 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
     predict the velocity field.
     """
 
-    def __init__(self, config: PI07lowlevelPlannerConfig, discrete_action_vocab_size: int | None = None):
+    def __init__(
+        self,
+        config: PI07LowLevelConfig,
+        discrete_action_vocab_size: int | None = None,
+        num_datasets: int = 1,
+    ):
+        """Initializes the PI07LowLevelFlowMatching model.
+
+        Args:
+            config: Model configuration.
+            discrete_action_vocab_size: Size of the discrete action vocabulary.
+            num_datasets: Number of (robot_type, control_mode) groups — the
+                leading dim of the stacked Normalize/Unnormalize buffers. Used
+                as the number of per-group projection heads when
+                ``config.per_group_projection`` is set, so the projection axis
+                stays in lockstep with the norm-head axis. Defaults to 1.
+        """
         super().__init__()
         self.config = config
+        self.num_datasets = num_datasets
 
-        paligemma_with_expert_config = PaliGemmaWithExpertConfig(
-            freeze_vision_encoder=self.config.freeze_vision_encoder,
-            train_expert_only=self.config.train_expert_only,
-            attention_implementation=self.config.attention_implementation,
-            load_pretrained_paligemma=False,
-            discrete_action_vocab_size=discrete_action_vocab_size,
-            dropout=self.config.dropout,
+        self.config.vlm_config.discrete_action_vocab_size = discrete_action_vocab_size
+        self.gemma3_with_expert = Gemma3WithExpertModel(self.config.vlm_config)
+
+        expert_hidden = self.gemma3_with_expert.config.gemma_expert_config.hidden_size
+        if config.proj_width != expert_hidden:
+            raise ValueError(
+                f"proj_width ({config.proj_width}) must equal the action expert's "
+                f"hidden_size ({expert_hidden}) so suffix embeddings are compatible "
+                f"with the expert transformer layers."
+            )
+
+        vlm_hidden_size = self.gemma3_with_expert.config.gemma3_config.text_config.hidden_size
+
+        self.video_encoder = SpaceTimeSiglipVideoEncoder(
+            vision_tower=self.gemma3_with_expert._vision_tower(),
+            multi_modal_projector=self.gemma3_with_expert._multi_modal_projector(),
+            max_num_frames=config.n_obs_steps,
+            spacetime_layer_stride=config.spacetime_layer_stride,
+            gradient_checkpointing=config.gradient_checkpointing,
         )
-        self.paligemma_with_expert = PaliGemmaWithExpertModel(paligemma_with_expert_config)
 
-        vlm_hidden_size = self.paligemma_with_expert.config.paligemma_config.text_config.hidden_size
-
-        # V-JEPA2 video encoder (replaces SigLIP)
-        encoder_dtype = getattr(torch, config.vjepa2_dtype) if config.vjepa2_dtype else None
-        self.video_encoder = VJEPA2VideoEncoder(
-            vjepa2_model_name=config.vjepa2_model_name,
-            num_frames=config.n_obs_steps,
-            crop_size=config.vjepa2_crop_size,
-            num_video_tokens=config.vjepa2_num_video_tokens,
-            vlm_hidden_size=vlm_hidden_size,
-            perceiver_heads=config.vjepa2_perceiver_heads,
-            freeze_encoder=config.freeze_vision_encoder,
-            encoder_dtype=encoder_dtype,
-        )
+        # Per-(robot_type, control_mode) state/action projections share the
+        # norm-head grouping: when `per_group_projection` is on, each of the
+        # three projections holds one (weight, bias) per group, selected
+        # per-sample by the same index that picks the norm head. When off they
+        # are plain nn.Linear, byte-identical to the pre-flag model. time_mlp_*
+        # stay shared either way.
+        def _make_proj(in_features: int, out_features: int) -> nn.Module:
+            if self.config.per_group_projection:
+                return PerGroupLinear(in_features, out_features, num_groups=self.num_datasets)
+            return nn.Linear(in_features, out_features)
 
         # Per-timestep state projection: each of the T state vectors becomes one token
-        self.state_proj = nn.Linear(self.config.max_state_dim, vlm_hidden_size)
+        self.state_proj = _make_proj(self.config.max_state_dim, vlm_hidden_size)
 
-        self.action_in_proj = nn.Linear(self.config.max_action_dim, self.config.proj_width)
-        self.action_out_proj = nn.Linear(self.config.proj_width, self.config.max_action_dim)
+        self.action_in_proj = _make_proj(self.config.max_action_dim, self.config.proj_width)
+        self.action_out_proj = _make_proj(self.config.proj_width, self.config.max_action_dim)
 
         self.time_mlp_in = nn.Linear(self.config.proj_width, self.config.proj_width)
         self.time_mlp_out = nn.Linear(self.config.proj_width, self.config.proj_width)
 
-        self.language_tokenizer = AutoTokenizer.from_pretrained("google/paligemma-3b-pt-224")
+        self.language_tokenizer = AutoTokenizer.from_pretrained("google/gemma-3-4b-pt")
+
+        # Length of the "Action: " indicator tokens — constant for a given
+        # tokenizer, so cache once instead of re-tokenizing on every forward
+        # call. Used together with discrete_action_max_length to compute the
+        # cross-attention prefix slice in forward()/sample_actions(), so the
+        # action expert sees the same prefix length at train and inference.
+        self._action_indicator_len = len(self.language_tokenizer.encode("Action: ", add_special_tokens=False))
 
     def sample_noise(self, shape: tuple[int, ...], device: torch.device | str) -> Tensor:
         return torch.normal(mean=0.0, std=1.0, size=shape, dtype=torch.float32, device=device)
@@ -1081,16 +1429,38 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
         time = time_beta * 0.999 + 0.001
         return time
 
-    def embed_video(self, video: Tensor) -> Tensor:
-        """Encode a video through V-JEPA2 + Perceiver reducer + projection.
+    def embed_video(self, video: Tensor, obs_history_is_pad: Tensor | None = None) -> Tensor:
+        """Encode a video through SpaceTimeSiglip + Perceiver reducer + projection.
 
         Args:
             video: (B, T, C, H, W)
+            obs_history_is_pad: Optional ``(B, T)`` bool mask — ``True`` for
+                padded history frames. Threaded into the SpaceTime SigLIP
+                encoder so temporal attention blocks padded frames (pixel-
+                zeroing alone is insufficient — the patch embedding bias and
+                temporal PE for ``t < T-1`` are non-zero, so zero pixels
+                still produce non-zero hidden states the current frame would
+                otherwise attend to).
 
         Returns:
             (B, num_video_tokens, vlm_hidden_size)
         """
-        return self.video_encoder(video)
+        return self.video_encoder(video, obs_history_is_pad=obs_history_is_pad)
+
+    @staticmethod
+    def _apply_proj(proj: nn.Module, x: Tensor, group_index: Tensor | None) -> Tensor:
+        """Call a projection that may be a plain ``nn.Linear`` or a ``PerGroupLinear``.
+
+        Keeps the call sites uniform: a ``PerGroupLinear`` additionally receives
+        the per-sample ``group_index``; any other callable (plain ``nn.Linear``,
+        or the 1-arg lambda / ``nn.Identity`` stubs the unit tests inject) is
+        called as ``proj(x)`` and ignores the index. The dispatch is on module
+        *type* (a construction-time, rank-invariant property), not on batch
+        data, so it fires no collective (CLAUDE.md rule 5).
+        """
+        if isinstance(proj, PerGroupLinear):
+            return proj(x, group_index)
+        return proj(x)
 
     def embed_prefix(
         self,
@@ -1108,23 +1478,52 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
         obs_history_is_pad: Tensor | None = None,
         subgoal_images: list[Tensor] | None = None,
         subgoal_img_masks: list[Tensor] | None = None,
+        group_index: Tensor | None = None,
+        sync_across_ranks: bool = True,
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Embed all prefix modalities and build the 1-D attention pattern.
 
-        Concatenation order:
+        Concatenation order -- matches π0.7 paper Fig. 19's "image goals come
+        after the text prompt" rule (subgoal block sits at the tail, just
+        before the optional discrete-action block):
 
-        ``[videos | language | State: | state(T) | ", " | response |
-        Subgoal: | subgoal_images… | ", " | metadata | ";\\n " |
+        ``[videos | language | State: | state(T) | <state-end> |
+        response? | metadata? | ";\\n "? |
+        Subgoal: subgoal_images... ", "? |
         ("Action:" + discrete_actions only when training)]``
 
-        Attention pattern (via ``att_masks`` cumsums):
-            - Video + language: bidirectional (``0``).
-            - ``State:``, projected state timestep tokens, comma after state: bidirectional (``0``).
-            - Response spans: prefix-LM style block opening (``[1, 0, …]`` inside the segment).
-            - ``Subgoal:``: new bidirectional block (``[1, 0, …]``).
-            - Subgoal image patches per camera: bidirectional blocks (``[1, 0, …]``).
-            - Commas/metadata / ``";\\n "``: mostly continued prefix blocks (see code).
-            - Discrete actions (training): causal ``1`` per timestep after ``Action:``.
+        ``<state-end>`` is ``", "`` when at least one optional middle block
+        (response / subgoal / metadata) contributes real tokens, else ``":\\n"``.
+        The trailing ``";\\n "`` prefix-end is only emitted in the former case;
+        without optional content the state-end already serves as the separator
+        before ``"Action: "``, so appending another would dangle spurious tokens.
+
+        Note (batch-wide gate): ``has_any_optional`` is computed by OR-ing the
+        masks across the whole batch, so a sample with no optional content
+        sharing a batch with samples that do have optionals still receives the
+        ``", "`` state-end and ``";\\n "`` prefix-end (with all-False masks on
+        the absent optional block). This keeps every sample in the batch
+        aligned to the same prefix layout — all-or-nothing per batch — which
+        is needed because the prefix length determines per-sample position
+        IDs and cross-attention offsets that must be uniform within a batch.
+        Acceptable in practice for the homogeneous batches used in training;
+        per-sample gating would require variable-length prefixes per sample.
+
+        Attention pattern (via ``att_masks`` cumsums). Paper §VI.B says
+        "observation tokens and subgoal image tokens use bidirectional
+        attention within themselves ... the following text tokens use causal
+        attention":
+
+            - Video patches: one bidirectional block (``[0] * N``).
+            - All text spans (language, ``State:``, state-end ``", "`` /
+              ``":\\n"``, response, metadata, ``";\\n "``, ``Subgoal:``,
+              trailing ``", "`` after subgoals, ``Action:``): one causal
+              block per token (``[1] * N``).
+            - State tokens (per-history-step linear projections): one
+              bidirectional block (``[1] + [0] * (T-1)``).
+            - Subgoal image patches: one bidirectional block per camera
+              (``[1] + [0] * (N-1)``).
+            - Discrete-action FAST tokens (training only): causal ``[1] * N``.
 
         Args:
             videos: List of video tensors, each ``(B, T, C, H, W)``.
@@ -1157,8 +1556,50 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
         att_masks = []
         bsize = lang_tokens.shape[0]
 
+        # Whether any optional middle block (response / subgoal / metadata) will
+        # actually contribute real tokens to the prefix. When all are dropped the
+        # state-end separator collapses to ":\n" and the trailing prefix-end is
+        # omitted, eliminating spurious dangling tokens that would otherwise break
+        # the cumsum at the indicator -> first-discrete boundary.
+        #
+        # Each ``has_*`` flag is OR-reduced across all ranks via
+        # ``_global_or_branch_decisions``. Different ranks process different
+        # micro-batches, so under stochastic ``*_drop_prob`` settings their
+        # local ``.any()`` values can diverge. If we let each rank take its
+        # local branch, FSDP / ZeRO-3 would launch different numbers of param
+        # all-gathers per rank and deadlock at NCCL (observed empirically:
+        # rank 0,1,3,4,5,7 stuck at SeqNum=274 ALLREDUCE, rank 2,6 at
+        # SeqNum=279 ALLGATHER_BASE). Synchronizing the *branch decision* —
+        # not the data — keeps every rank running the same set of collectives.
+        # Ranks whose local data is all-dropped still embed real tokens with
+        # all-False masks; downstream attention / loss respect the mask, so
+        # accuracy is preserved.
+        #
+        # The same call also asserts cross-rank agreement on field *presence*
+        # (None vs Tensor), bundled into the same all-reduce. The inner gates
+        # (``if has_response and response_tokens is not None``) assume field
+        # presence is a global property of the dataset config. If a future
+        # heterogeneous-mixture change ever makes that not true, the helper
+        # raises a loud ``RuntimeError`` here rather than letting the branches
+        # silently re-desync and hang at NCCL hours into a run.
+        device = lang_tokens.device
+        response_present_local = response_tokens is not None and response_masks is not None
+        subgoal_present_local = bool(subgoal_images) and bool(subgoal_img_masks)
+        metadata_present_local = metadata_tokens is not None and metadata_masks is not None
+        has_response_local = response_present_local and bool(response_masks.any())
+        has_subgoal_local = subgoal_present_local and any(bool(m.any()) for m in subgoal_img_masks)
+        has_metadata_local = metadata_present_local and bool(metadata_masks.any())
+        has_response, has_subgoal, has_metadata = _global_or_branch_decisions(
+            presence_locals=(response_present_local, subgoal_present_local, metadata_present_local),
+            any_locals=(has_response_local, has_subgoal_local, has_metadata_local),
+            field_names=("response", "subgoal", "metadata"),
+            device=device,
+            sync_across_ranks=sync_across_ranks,
+        )
+        has_any_optional = bool(has_response or has_subgoal or has_metadata)
+
         for vid, vid_mask in zip(videos, vid_masks, strict=True):
-            vid_emb = self.embed_video(vid)  # (B, num_video_tokens, vlm_hidden)
+            vid_emb = self.embed_video(vid, obs_history_is_pad=obs_history_is_pad)
             vid_emb = vid_emb.to(dtype=_preferred_dtype())
 
             num_vid_embs = vid_emb.shape[1]
@@ -1169,15 +1610,22 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
 
             att_masks += [0] * num_vid_embs
 
-        lang_emb = self.paligemma_with_expert.embed_language_tokens(lang_tokens)
-        lang_emb_dim = lang_emb.shape[-1]
-        lang_emb = lang_emb * math.sqrt(lang_emb_dim)
+        # Gemma 3's `embed_tokens` is a `Gemma3TextScaledWordEmbedding` that
+        # already multiplies by sqrt(hidden_size) internally — do NOT scale
+        # again here (unlike pi05, whose PaliGemma Gemma-v1 embedding is a
+        # plain nn.Embedding with the normalizer applied later in the stock
+        # forward that we bypass).  Applies to every `embed_language_tokens`
+        # call in this method.
+        lang_emb = self.gemma3_with_expert.embed_language_tokens(lang_tokens)
 
         embs.append(lang_emb)
         pad_masks.append(lang_masks)
 
+        # Per π0.7 paper §VI.B: "The following text tokens use causal attention".
+        # Language tokens open one causal block per token after the bidirectional
+        # video prefix.
         num_lang_embs = lang_emb.shape[1]
-        att_masks += [0] * num_lang_embs
+        att_masks += [1] * num_lang_embs
 
         state_start_indicator_ids = self.language_tokenizer.encode("State: ", add_special_tokens=False)
         state_start_tokens = torch.tensor(
@@ -1185,9 +1633,7 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
             device=lang_tokens.device,
             dtype=torch.long,
         )
-        state_start_emb = self.paligemma_with_expert.embed_language_tokens(state_start_tokens)
-        state_start_dim = state_start_emb.shape[-1]
-        state_start_emb = state_start_emb * math.sqrt(state_start_dim)
+        state_start_emb = self.gemma3_with_expert.embed_language_tokens(state_start_tokens)
 
         num_state_start_embs = state_start_emb.shape[1]
         state_start_mask = torch.ones(
@@ -1196,128 +1642,191 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
 
         embs.append(state_start_emb)
         pad_masks.append(state_start_mask)
-        att_masks += [0] * num_state_start_embs
+        # "State: " indicator is text → causal per paper §VI.B.
+        att_masks += [1] * num_state_start_embs
+
+        # Build the state pad mask first so masked (dropped / historical) steps
+        # can be zeroed *after* normalization but *before* projection.
+        # state: (B, T, max_state_dim); num_state_tokens == T.
+        num_state_tokens = state.shape[1]  # T
+        if obs_history_is_pad is not None:
+            state_mask = ~obs_history_is_pad  # (B, T) — `~` allocates a fresh tensor
+        else:
+            # Absent → assume all history is padded; only current step is real.
+            state_mask = torch.zeros(bsize, num_state_tokens, dtype=torch.bool, device=state.device)
+        # Current step (t = T-1) is ALWAYS real even when the dataset's
+        # history_state_drop_prob augmentation marks obs_history_is_pad all-True.
+        # Without this override the policy would condition on no state at all,
+        # since attention to the current state token would be masked out —
+        # defeating the purpose of preserving the current frame. Both branches
+        # above produce fresh tensors (`~` allocates; `torch.zeros` allocates),
+        # so the `[:, -1] = True` write below does not reach the caller's
+        # `obs_history_is_pad`.
+        state_mask[:, -1] = True
+
+        # Defense-in-depth: zero the (already-normalized) state at masked steps so
+        # no historical proprioception leaks even if the attention mask later
+        # regresses. The current step is preserved by `state_mask[:, -1] = True`.
+        # This runs AFTER normalize_inputs and BEFORE state_proj, so a masked slot
+        # becomes a clean post-norm zero — never the ill `-mean/std` that zeroing a
+        # *raw* state before normalization would produce.
+        state = state.masked_fill(rearrange(~state_mask, "b t -> b t 1"), 0.0)
 
         # Project each timestep's state into a separate VLM token
         # state: (B, T, max_state_dim) -> state_emb: (B, T, vlm_hidden_size)
-        state_emb = self.state_proj(state.to(dtype=_preferred_dtype()))
-        num_state_tokens = state_emb.shape[1]  # T
-        if obs_history_is_pad is not None:
-            state_mask = ~obs_history_is_pad  # True = real, False = padded
-        else:
-            state_mask = torch.ones(bsize, num_state_tokens, dtype=torch.bool, device=state.device)
+        state_emb = self._apply_proj(self.state_proj, state.to(dtype=_preferred_dtype()), group_index)
 
         embs.append(state_emb)
         pad_masks.append(state_mask)
-        att_masks += [0] * num_state_tokens  # full attention with video and language
+        # State tokens form their own bidirectional block (one per history step).
+        # The paper §VI.B describes state as a linear-projection embedding that is
+        # treated as an individual token, but does not classify it as text-causal,
+        # so we keep the bidirectional-among-state behaviour while opening a fresh
+        # block so it does not bleed into the now-causal "State: " indicator.
+        att_masks += [1] + [0] * (num_state_tokens - 1)
 
-        state_end_indicator_ids = self.language_tokenizer.encode(", ", add_special_tokens=False)
+        # When optional middle blocks follow, use ", " as a state -> optional separator;
+        # otherwise collapse to ":\n" so the trailing prefix-end can be omitted.
+        state_end_str = ", " if has_any_optional else ":\n"
+        state_end_indicator_ids = self.language_tokenizer.encode(state_end_str, add_special_tokens=False)
         state_end_tokens = torch.tensor(
             [state_end_indicator_ids] * bsize,
             device=lang_tokens.device,
             dtype=torch.long,
         )
-        state_end_emb = self.paligemma_with_expert.embed_language_tokens(state_end_tokens)
-        state_end_dim = state_end_emb.shape[-1]
-        state_end_emb = state_end_emb * math.sqrt(state_end_dim)
+        state_end_emb = self.gemma3_with_expert.embed_language_tokens(state_end_tokens)
 
         num_state_end_embs = state_end_emb.shape[1]
         state_end_mask = torch.ones(bsize, num_state_end_embs, dtype=torch.bool, device=lang_tokens.device)
 
         embs.append(state_end_emb)
         pad_masks.append(state_end_mask)
-        att_masks += [0] * num_state_end_embs
+        # state-end separator (", " or ":\n") is text → causal per paper §VI.B.
+        att_masks += [1] * num_state_end_embs
 
-        response_emb = self.paligemma_with_expert.embed_language_tokens(response_tokens)
-        response_emb_dim = response_emb.shape[-1]
-        response_emb = response_emb * math.sqrt(response_emb_dim)
-        embs.append(response_emb)
-        pad_masks.append(response_masks)
-        num_response_embs = response_emb.shape[1]
-        att_masks += [1] + [0] * (num_response_embs - 1)
+        # Only embed response when at least one sample in *any rank's* batch has
+        # real response tokens. The decision is taken on the globally-synced
+        # ``has_response`` flag (computed above) — using a local ``.any()``
+        # check here would let different ranks diverge into different code
+        # paths and deadlock under FSDP / ZeRO-3.
+        if has_response and response_tokens is not None and response_masks is not None:
+            response_emb = self.gemma3_with_expert.embed_language_tokens(response_tokens)
+            embs.append(response_emb)
+            pad_masks.append(response_masks)
+            # Response (Subtask) is text → fully causal per paper §VI.B (was
+            # prefix-LM `[1] + [0]*(N-1)`, leaking future-token information into
+            # the response loss).
+            num_response_embs = response_emb.shape[1]
+            att_masks += [1] * num_response_embs
 
-        subgoal_img_start_indicator_ids = self.language_tokenizer.encode(
-            "Subgoal: ", add_special_tokens=False
-        )
-        subgoal_img_start_tokens = torch.tensor(
-            [subgoal_img_start_indicator_ids] * bsize,
-            device=lang_tokens.device,
-            dtype=torch.long,
-        )
-        subgoal_img_start_emb = self.paligemma_with_expert.embed_language_tokens(subgoal_img_start_tokens)
-        subgoal_img_start_dim = subgoal_img_start_emb.shape[-1]
-        subgoal_img_start_emb = subgoal_img_start_emb * math.sqrt(subgoal_img_start_dim)
+        # Same global-synced gate for metadata.
+        if has_metadata and metadata_tokens is not None and metadata_masks is not None:
+            metadata_emb = self.gemma3_with_expert.embed_language_tokens(metadata_tokens)
+            embs.append(metadata_emb)
+            pad_masks.append(metadata_masks)
+            # Metadata is text → causal per paper §VI.B.
+            att_masks += [1] * metadata_emb.shape[1]
 
-        num_subgoal_img_start_embs = subgoal_img_start_emb.shape[1]
-        subgoal_img_start_mask = torch.ones(
-            bsize, num_subgoal_img_start_embs, dtype=torch.bool, device=lang_tokens.device
-        )
+        # Only emit the ";\n " prefix-end when at least one optional middle block was added
+        # above. With no optional content, the state-end already collapsed to ":\n" and acts
+        # as the separator before "Action: " — appending another would dangle spurious tokens.
+        if has_any_optional:
+            prefix_end_indicator_ids = self.language_tokenizer.encode(";\n ", add_special_tokens=False)
+            prefix_end_tokens = torch.tensor(
+                [prefix_end_indicator_ids] * bsize,
+                device=lang_tokens.device,
+                dtype=torch.long,
+            )
+            prefix_end_emb = self.gemma3_with_expert.embed_language_tokens(prefix_end_tokens)
 
-        embs.append(subgoal_img_start_emb)
-        pad_masks.append(subgoal_img_start_mask)
-        att_masks += [1] + [0] * (num_subgoal_img_start_embs - 1)
+            num_prefix_end_embs = prefix_end_emb.shape[1]
+            prefix_end_mask = torch.ones(
+                bsize, num_prefix_end_embs, dtype=torch.bool, device=lang_tokens.device
+            )
 
-        for (
-            subgoal_img,
-            subgoal_img_mask,
-        ) in zip(subgoal_images, subgoal_img_masks, strict=True):
-            subgoal_img_emb = self.paligemma_with_expert.embed_image(subgoal_img)
-            subgoal_img_emb = subgoal_img_emb.to(dtype=_preferred_dtype())
+            embs.append(prefix_end_emb)
+            pad_masks.append(prefix_end_mask)
+            # ";\n " separator is text → causal per paper §VI.B.
+            att_masks += [1] * num_prefix_end_embs
 
-            # image embeddings don't need to be unnormalized because `fix/lerobot_openpi` branch of huggingface
-            # already removed the normalization inside PaliGemma
+        # Per π0.7 paper Fig. 19 caption: "When image goals are present, we include
+        # them as an additional block-causal bidirectional block, **after the text
+        # prompt**." So the subgoal block sits at the tail of the prefix, after all
+        # text (lang / state / response / metadata / ";\n ") and before the
+        # training-only discrete-action block.
+        #
+        # Same global-synced gate for the subgoal block. ``has_subgoal`` is
+        # globally OR-reduced above, so all ranks take this branch together
+        # whenever any rank's micro-batch has at least one real subgoal image.
+        # Skipping the local-``.any()`` branch and falling through to
+        # all-pad data on a rank that locally has none would re-introduce
+        # the FSDP NCCL desync.
+        if has_subgoal and subgoal_images:
+            # Per-sample availability: True iff at least one camera slot
+            # has a real subgoal image for that sample. In a mixed batch
+            # (some samples have subgoals, others don't), the "Subgoal: "
+            # header and trailing ", " footer must follow this same mask —
+            # otherwise pad-only samples would receive real (unmasked)
+            # indicator tokens with no image content behind them, which
+            # the model would then attend to as if they were grounded.
+            sample_has_subgoal = torch.stack([m.to(dtype=torch.bool) for m in subgoal_img_masks], dim=0).any(
+                dim=0
+            )
 
-            bsize, num_subgoal_img_embs = subgoal_img_emb.shape[:2]
-            subgoal_img_mask = subgoal_img_mask[:, None].expand(bsize, num_subgoal_img_embs)
+            subgoal_img_start_indicator_ids = self.language_tokenizer.encode(
+                "Subgoal: ", add_special_tokens=False
+            )
+            subgoal_img_start_tokens = torch.tensor(
+                [subgoal_img_start_indicator_ids] * bsize,
+                device=lang_tokens.device,
+                dtype=torch.long,
+            )
+            subgoal_img_start_emb = self.gemma3_with_expert.embed_language_tokens(subgoal_img_start_tokens)
 
-            embs.append(subgoal_img_emb)
-            pad_masks.append(subgoal_img_mask)
+            num_subgoal_img_start_embs = subgoal_img_start_emb.shape[1]
+            subgoal_img_start_mask = sample_has_subgoal[:, None].expand(bsize, num_subgoal_img_start_embs)
 
-            # Create attention masks so that image tokens attend to each other
-            att_masks += [1] + [0] * (num_subgoal_img_embs - 1)
+            embs.append(subgoal_img_start_emb)
+            pad_masks.append(subgoal_img_start_mask)
+            # "Subgoal: " indicator is text → causal per paper §VI.B.
+            att_masks += [1] * num_subgoal_img_start_embs
 
-        subgoal_img_end_indicator_ids = self.language_tokenizer.encode(", ", add_special_tokens=False)
-        subgoal_img_end_tokens = torch.tensor(
-            [subgoal_img_end_indicator_ids] * bsize,
-            device=lang_tokens.device,
-            dtype=torch.long,
-        )
-        subgoal_img_end_emb = self.paligemma_with_expert.embed_language_tokens(subgoal_img_end_tokens)
-        subgoal_img_end_dim = subgoal_img_end_emb.shape[-1]
-        subgoal_img_end_emb = subgoal_img_end_emb * math.sqrt(subgoal_img_end_dim)
+            for (
+                subgoal_img,
+                subgoal_img_mask,
+            ) in zip(subgoal_images, subgoal_img_masks, strict=True):
+                subgoal_img_emb = self.gemma3_with_expert.embed_image(subgoal_img)
+                subgoal_img_emb = subgoal_img_emb.to(dtype=_preferred_dtype())
 
-        num_subgoal_img_end_embs = subgoal_img_end_emb.shape[1]
-        subgoal_img_end_mask = torch.ones(
-            bsize, num_subgoal_img_end_embs, dtype=torch.bool, device=lang_tokens.device
-        )
+                # Gemma 3's projector does not apply the `/ sqrt(text_hidden_size)`
+                # scaling that stock PaliGemma does, so no un-normalization is
+                # required here (matches `embed_image` in `gemma3_with_expert.py`).
 
-        embs.append(subgoal_img_end_emb)
-        pad_masks.append(subgoal_img_end_mask)
-        att_masks += [0] * num_subgoal_img_end_embs
+                bsize, num_subgoal_img_embs = subgoal_img_emb.shape[:2]
+                subgoal_img_mask = subgoal_img_mask[:, None].expand(bsize, num_subgoal_img_embs)
 
-        metadata_emb = self.paligemma_with_expert.embed_language_tokens(metadata_tokens)
-        metadata_emb_dim = metadata_emb.shape[-1]
-        metadata_emb = metadata_emb * math.sqrt(metadata_emb_dim)
-        embs.append(metadata_emb)
-        pad_masks.append(metadata_masks)
-        att_masks += [1] + [0] * (metadata_emb.shape[1] - 1)
+                embs.append(subgoal_img_emb)
+                pad_masks.append(subgoal_img_mask)
 
-        prefix_end_indicator_ids = self.language_tokenizer.encode(";\n ", add_special_tokens=False)
-        prefix_end_tokens = torch.tensor(
-            [prefix_end_indicator_ids] * bsize,
-            device=lang_tokens.device,
-            dtype=torch.long,
-        )
-        prefix_end_emb = self.paligemma_with_expert.embed_language_tokens(prefix_end_tokens)
-        prefix_end_dim = prefix_end_emb.shape[-1]
-        prefix_end_emb = prefix_end_emb * math.sqrt(prefix_end_dim)
+                # Subgoal images: bidirectional within themselves, can attend everything
+                # earlier in the prefix (paper §VI.B). One bidirectional block per camera.
+                att_masks += [1] + [0] * (num_subgoal_img_embs - 1)
 
-        num_prefix_end_embs = prefix_end_emb.shape[1]
-        prefix_end_mask = torch.ones(bsize, num_prefix_end_embs, dtype=torch.bool, device=lang_tokens.device)
+            subgoal_img_end_indicator_ids = self.language_tokenizer.encode(", ", add_special_tokens=False)
+            subgoal_img_end_tokens = torch.tensor(
+                [subgoal_img_end_indicator_ids] * bsize,
+                device=lang_tokens.device,
+                dtype=torch.long,
+            )
+            subgoal_img_end_emb = self.gemma3_with_expert.embed_language_tokens(subgoal_img_end_tokens)
 
-        embs.append(prefix_end_emb)
-        pad_masks.append(prefix_end_mask)
-        att_masks += [0] * num_prefix_end_embs
+            num_subgoal_img_end_embs = subgoal_img_end_emb.shape[1]
+            subgoal_img_end_mask = sample_has_subgoal[:, None].expand(bsize, num_subgoal_img_end_embs)
+
+            embs.append(subgoal_img_end_emb)
+            pad_masks.append(subgoal_img_end_mask)
+            # ", " separator after subgoal images is text → causal per paper §VI.B.
+            att_masks += [1] * num_subgoal_img_end_embs
 
         if discrete_actions is not None:
             discrete_action_start_indicator_ids = self.language_tokenizer.encode(
@@ -1328,11 +1837,9 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
                 device=lang_tokens.device,
                 dtype=torch.long,
             )
-            discrete_action_start_emb = self.paligemma_with_expert.embed_language_tokens(
+            discrete_action_start_emb = self.gemma3_with_expert.embed_language_tokens(
                 discrete_action_start_tokens
             )
-            discrete_action_start_dim = discrete_action_start_emb.shape[-1]
-            discrete_action_start_emb = discrete_action_start_emb * math.sqrt(discrete_action_start_dim)
 
             num_discrete_action_start_embs = discrete_action_start_emb.shape[1]
             discrete_action_start_mask = torch.ones(
@@ -1341,9 +1848,13 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
 
             embs.append(discrete_action_start_emb)
             pad_masks.append(discrete_action_start_mask)
-            att_masks += [1] + [0] * (num_discrete_action_start_embs - 1)
+            # Each "Action: " indicator token is its own causal block. Using
+            # [1] + [0]*(N-1) collapses them into a single bidirectional block, which
+            # shifts the cumsum at the indicator -> first-discrete boundary by N-1
+            # and breaks the discrete-action CE loss.
+            att_masks += [1] * num_discrete_action_start_embs
 
-            discrete_action_emb = self.paligemma_with_expert.embed_discrete_actions(discrete_actions)
+            discrete_action_emb = self.gemma3_with_expert.embed_discrete_actions(discrete_actions)
             embs.append(discrete_action_emb.to(dtype=_preferred_dtype()))
             pad_masks.append(discrete_action_masks)
             att_masks += [1] * discrete_action_emb.shape[1]
@@ -1355,7 +1866,9 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
 
         return embs, pad_masks, att_masks
 
-    def embed_suffix(self, noisy_actions: Tensor, timestep: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    def embed_suffix(
+        self, noisy_actions: Tensor, timestep: Tensor, group_index: Tensor | None = None
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Embed noisy actions and flow-matching timestep for the action expert.
 
         Projects actions through ``action_in_proj`` and computes an
@@ -1386,7 +1899,7 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
         )
 
         noisy_actions = noisy_actions.to(dtype=dtype)
-        action_emb = self.action_in_proj(noisy_actions)
+        action_emb = self._apply_proj(self.action_in_proj, noisy_actions, group_index)
 
         def time_mlp_func(time_emb):
             x = self.time_mlp_in(time_emb)
@@ -1432,7 +1945,10 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
         metadata_masks: Tensor | None = None,
         response_tokens: Tensor | None = None,
         response_masks: Tensor | None = None,
-    ) -> dict[str, Tensor]:
+        real_action_dim: Tensor | None = None,
+        group_index: Tensor | None = None,
+        return_per_sample: bool = False,
+    ) -> dict[str, Tensor | PerSampleLoss]:
         """Training forward pass: embed all modalities and compute losses.
 
         Runs the VLM on the prefix (video, language, response, state, subgoal
@@ -1482,14 +1998,20 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
             obs_history_is_pad=obs_history_is_pad,
             subgoal_images=subgoal_images,
             subgoal_img_masks=subgoal_img_masks,
+            group_index=group_index,
         )
 
         vlm_2d_attention_mask = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         vlm_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 
-        num_cross_att_tokens = prefix_embs.shape[1] - self.config.discrete_action_max_length
+        # Exclude both the "Action: " indicator tokens and the discrete action tokens from
+        # cross-attention so the action expert sees the same prefix length at train and inference
+        # (at inference, neither is in the prefix). Matches pi05's discrete_action_indicator_max_length logic.
+        num_cross_att_tokens = (
+            prefix_embs.shape[1] - self._action_indicator_len - self.config.discrete_action_max_length
+        )
 
-        (prefix_out, _), past_key_values = self.paligemma_with_expert.forward(
+        (prefix_out, _), past_key_values = self.gemma3_with_expert.forward(
             attention_mask=vlm_2d_attention_mask,
             position_ids=vlm_position_ids,
             past_key_values=None,
@@ -1517,7 +2039,9 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
-        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, time)
+        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(
+            x_t, time, group_index=group_index
+        )
 
         action_expert_2d_attention_mask = make_att_2d_masks(
             suffix_pad_masks,
@@ -1525,18 +2049,21 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
             n_cross_att_tokens=num_cross_att_tokens,
             cross_att_pad_masks=prefix_pad_masks[:, :num_cross_att_tokens],
         )
-        prefix_offsets = torch.sum(prefix_pad_masks[:, : -self.config.discrete_action_max_length], dim=-1)[
-            :, None
-        ]
+        prefix_offsets = torch.sum(
+            prefix_pad_masks[:, : -(self._action_indicator_len + self.config.discrete_action_max_length)],
+            dim=-1,
+        )[:, None]
         action_expert_position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
 
         assert past_key_values is not None
         kv_cache: dict = past_key_values
-        for layer_idx in kv_cache:
-            kv_cache[layer_idx]["key_states"] = kv_cache[layer_idx]["key_states"].detach()
-            kv_cache[layer_idx]["value_states"] = kv_cache[layer_idx]["value_states"].detach()
+        if self.config.knowledge_insulation:
+            # stop gradient to avoid backpropagating from action expert to VLM
+            for layer_idx in kv_cache:
+                kv_cache[layer_idx]["key_states"] = kv_cache[layer_idx]["key_states"].detach()
+                kv_cache[layer_idx]["value_states"] = kv_cache[layer_idx]["value_states"].detach()
 
-        (_, suffix_out), _ = self.paligemma_with_expert.forward(
+        (_, suffix_out), _ = self.gemma3_with_expert.forward(
             attention_mask=action_expert_2d_attention_mask,
             position_ids=action_expert_position_ids,
             past_key_values=kv_cache,
@@ -1547,25 +2074,24 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
         )
 
         assert suffix_out is not None
-        suffix_out = suffix_out[:, -self.config.n_action_steps :]
-        v_t = self.action_out_proj(suffix_out)
+        # Supervise the whole chunk the model was trained to predict. n_action_steps
+        # is the inference-time execution horizon only and must not truncate the
+        # training target (chunk_size is the prediction horizon).
+        suffix_out = suffix_out[:, -self.config.chunk_size :]
+        v_t = self._apply_proj(self.action_out_proj, suffix_out, group_index)
         v_t = v_t.to(dtype=torch.float32)
 
-        mse_loss = F.mse_loss(u_t, v_t, reduction="none")
-
-        postfix_mask = rearrange(torch.logical_not(prefix_mask), "b c -> b c 1")
-
-        if actions_is_pad is not None:
-            in_episode_bound = ~actions_is_pad
-            in_episode_bound = rearrange(in_episode_bound, "b c -> b c 1")
-            postfix_mask = torch.logical_and(postfix_mask, in_episode_bound)
-
-        mse_loss = mse_loss * postfix_mask
-
-        mse_loss = mse_loss[:, :, : self.config.max_action_dim]
-
-        postfix_mask_expanded = repeat(postfix_mask, "b c 1 -> b c d", d=mse_loss.shape[-1])
-        mse_loss = mse_loss.sum() / (postfix_mask_expanded.sum() + 1e-8)
+        # Shared masked-MSE reduction; see pi05 for the rationale.
+        mse_result = flow_matching_masked_mse(
+            u_t=u_t,
+            v_t=v_t,
+            max_action_dim=self.config.max_action_dim,
+            prefix_mask=prefix_mask,
+            actions_is_pad=actions_is_pad,
+            real_action_dim=real_action_dim,
+            return_per_sample=return_per_sample,
+        )
+        mse_loss, mse_per_sample = mse_result if return_per_sample else (mse_result, None)
 
         assert discrete_actions is not None
         assert discrete_action_masks is not None
@@ -1574,7 +2100,7 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
         discrete_token_start = -self.config.discrete_action_max_length
         discrete_action_slice_object = slice(discrete_token_start - 1, -1)
         discrete_action_out = prefix_out[:, discrete_action_slice_object]
-        logits = self.paligemma_with_expert.da_head(discrete_action_out)
+        logits = self.gemma3_with_expert.da_head(discrete_action_out)
 
         logits = logits.to(dtype=torch.float32)
         logits = rearrange(logits, "b s d -> (b s) d")
@@ -1586,9 +2112,17 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
         discrete_action_is_pad = ~discrete_action_masks
         discrete_action_ce_loss = discrete_action_ce_loss * ~discrete_action_is_pad
 
+        ce_per_sample_loss = (
+            ce_per_sample(discrete_action_ce_loss, ~discrete_action_is_pad) if return_per_sample else None
+        )
+
         discrete_action_ce_loss = discrete_action_ce_loss.mean()
 
-        return {"MSE": mse_loss, "CE": discrete_action_ce_loss}
+        out: dict[str, Tensor | PerSampleLoss] = {"MSE": mse_loss, "CE": discrete_action_ce_loss}
+        if return_per_sample:
+            out["MSE_per_sample"] = mse_per_sample
+            out["CE_per_sample"] = ce_per_sample_loss
+        return out
 
     def sample_actions(
         self,
@@ -1606,6 +2140,8 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
         metadata_masks: Tensor | None = None,
         response_tokens: Tensor | None = None,
         response_masks: Tensor | None = None,
+        obs_history_is_pad: Tensor | None = None,
+        group_index: Tensor | None = None,
     ) -> Tensor:
         """Inference: iteratively denoise to produce a continuous action chunk.
 
@@ -1630,6 +2166,13 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
             metadata_masks: Optional mask for metadata tokens.
             response_tokens: Optional subtask response token IDs.
             response_masks: Optional mask for response tokens.
+            obs_history_is_pad: Optional ``(B, T)`` bool mask flagging padded
+                history slots (``True`` = padded). Emitted by
+                ``PI07LowLevelPolicy._build_history_batch`` so the encoder can
+                use real mid-episode history while still masking out the
+                start-of-episode zero-fill. ``None`` falls back to "all
+                history padded except current" via ``embed_prefix`` and the
+                encoder's None-fallback.
 
         Returns:
             Denoised action chunk ``(B, chunk_size, max_action_dim)``.
@@ -1653,13 +2196,18 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
             metadata_masks,
             subgoal_images=subgoal_images,
             subgoal_img_masks=subgoal_img_masks,
+            obs_history_is_pad=obs_history_is_pad,
+            group_index=group_index,
+            # Independent per-rank rollout (sim eval): skip the cross-rank branch
+            # all-reduce so variable-length rollouts don't desync at NCCL.
+            sync_across_ranks=False,
         )
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 
         num_cross_att_tokens = prefix_embs.shape[1]
 
-        (prefix_out, _), past_kv = self.paligemma_with_expert.forward(
+        (prefix_out, _), past_kv = self.gemma3_with_expert.forward(
             attention_mask=prefix_att_2d_masks,
             position_ids=prefix_position_ids,
             past_key_values=None,
@@ -1684,6 +2232,7 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
                 past_key_values,
                 x_t,
                 masked_time,
+                group_index=group_index,
             )
 
             x_t += dt * v_t
@@ -1698,6 +2247,7 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
         past_key_values: list[dict[str, Tensor]],
         x_t: Tensor,
         time: Tensor,
+        group_index: Tensor | None = None,
     ) -> Tensor:
         """Run one action-expert forward pass to predict the velocity field.
 
@@ -1715,7 +2265,9 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
         Returns:
             Predicted velocity ``(B, n_action_steps, max_action_dim)``.
         """
-        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, time)
+        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(
+            x_t, time, group_index=group_index
+        )
 
         num_cross_att_tokens = prefix_pad_masks.shape[1]
         action_expert_2d_attention_mask = make_att_2d_masks(
@@ -1727,7 +2279,7 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
         prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]
         action_expert_position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
 
-        outputs_embeds, _ = self.paligemma_with_expert.forward(
+        outputs_embeds, _ = self.gemma3_with_expert.forward(
             attention_mask=action_expert_2d_attention_mask,
             position_ids=action_expert_position_ids,
             past_key_values=past_key_values,
@@ -1738,7 +2290,10 @@ class PI07LowLevelPlannerFlowMatching(nn.Module):
         )
         suffix_out = outputs_embeds[1]
         assert suffix_out is not None
-        suffix_out = suffix_out[:, -self.config.n_action_steps :]
-        v_t = self.action_out_proj(suffix_out)
+        # Denoise the full chunk_size chunk so v_t matches x_t in the Euler step.
+        # n_action_steps (execution horizon) is applied later in select_action, not
+        # at decode time.
+        suffix_out = suffix_out[:, -self.config.chunk_size :]
+        v_t = self._apply_proj(self.action_out_proj, suffix_out, group_index)
         v_t = v_t.to(dtype=torch.float32)
         return v_t

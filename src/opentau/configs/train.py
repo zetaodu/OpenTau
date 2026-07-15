@@ -32,13 +32,14 @@ from huggingface_hub.errors import HfHubHTTPError
 
 from opentau.configs import parser
 from opentau.configs.default import DatasetMixtureConfig, EvalConfig, WandBConfig
-from opentau.configs.deployment import ServerConfig
+from opentau.configs.deployment import PlannerConfig, ServerConfig
 from opentau.configs.policies import (
     PreTrainedConfig,
-    load_stripped_config_to_tempfile,
+    load_resolved_config_dict,
     strip_deprecated_fields_from_json,
-    warn_deprecated_latency_fields,
-    warn_removed_policy_fields,
+    warn_deprecated_latency_fields_from_dict,
+    warn_removed_policy_fields_from_dict,
+    write_stripped_config_to_tempfile,
 )
 from opentau.envs.configs import EnvConfig
 from opentau.optim import OptimizerConfig
@@ -123,7 +124,24 @@ class TrainPipelineConfig(HubMixin):
             is disabled. Defaults to 0.
         last_checkpoint_only: If True, only evaluate the last checkpoint.
             Defaults to True.
+        running_best_count: Number of "running best" checkpoints to keep, i.e. the
+            checkpoint(s) that achieved the best metric so far. If 0, the feature is disabled
+            (like `eval_freq`/`val_freq`). When >= 1, after an eval/validation step that hits a
+            new best the current weights are saved (or, if that step already wrote a regular
+            `save_freq` checkpoint, that directory is reused); older running-bests are evicted
+            down to `running_best_count`, but one that coincided with a regular checkpoint is
+            left to the normal retention logic. Running-bests are protected from
+            `last_checkpoint_only` pruning, and work even when `save_checkpoint` is False (only
+            the best-performing checkpoints are then written, so resume granularity is limited
+            to running-best steps). Defaults to 0.
+        running_best_metric: Which metric drives the running best. One of "auto", "eval_success"
+            (maximize sim-eval success rate), or "val_loss" (minimize validation loss). "auto"
+            resolves to "eval_success" when sim eval is configured (env set and eval_freq > 0),
+            otherwise "val_loss". Only used when `running_best_count` >= 1. Defaults to "auto".
         server: Configuration for the gRPC inference server. Defaults to ServerConfig().
+        planner: Configuration for the high-level planner of the gRPC inference server
+            (`server.py`). Disabled by default, in which case only the VLA policy is
+            served. Defaults to PlannerConfig().
     """
 
     dataset_mixture: DatasetMixtureConfig
@@ -173,12 +191,22 @@ class TrainPipelineConfig(HubMixin):
     eval_freq: int = 0  # evaluate every eval_freq steps
     val_freq: int = 0  # validate every val_freq steps, if 0, then a validation split is not created
     last_checkpoint_only: bool = True
+    # Keep the best-performing checkpoint(s) ("running best") in addition to the regular ones.
+    # 0 disables the feature (cf. eval_freq/val_freq); >= 1 keeps that many running bests.
+    running_best_count: int = 0
+    running_best_metric: str = "auto"  # "auto" | "eval_success" | "val_loss"
     # gRPC inference server configuration
     server: ServerConfig = field(default_factory=ServerConfig)
+    # high-level planner configuration for the hierarchical gRPC inference server
+    planner: PlannerConfig = field(default_factory=PlannerConfig)
 
     def __post_init__(self):
         """Initialize post-creation attributes and validate batch size configuration."""
         self.checkpoint_path = None
+        # Runtime-only resolution of ``running_best_metric`` ("auto" -> concrete metric),
+        # set in ``validate()``. Deliberately not a dataclass field so it is never serialized
+        # (a resumed "auto" run must stay "auto", not freeze to whatever it resolved to once).
+        self.running_best_metric_resolved = None
 
         if self.dataloader_batch_size is None and self.batch_size is None:
             raise ValueError("At least one of `batch_size` and `dataloader_batch_size` should be set.")
@@ -272,7 +300,6 @@ class TrainPipelineConfig(HubMixin):
             self.policy.max_action_state = self.max_action_dim
             self.policy.chunk_size = self.action_chunk
 
-            # Sync observation-history settings from dataset_mixture to policy.
             # The policy's ``n_obs_steps`` determines the T dimension its
             # encoder expects; the dataset_mixture's ``n_obs_history`` is
             # what the dataloader actually produces. They must agree.
@@ -286,16 +313,89 @@ class TrainPipelineConfig(HubMixin):
                         "treated as 1 when unset). Set dataset_mixture.n_obs_history "
                         "to match policy.n_obs_steps."
                     )
-                # Only some policies (currently pi05_mem) carry a
-                # ``history_interval`` field for inference-buffer sampling.
-                if hasattr(self.policy, "history_interval"):
-                    if self.policy.history_interval is None:
-                        self.policy.history_interval = dm.history_interval
-                    elif (self.policy.history_interval or 1) != (dm.history_interval or 1):
-                        raise ValueError(
-                            f"policy.history_interval ({self.policy.history_interval}) != "
-                            f"dataset_mixture.history_interval ({dm.history_interval})"
-                        )
+
+        self._validate_running_best()
+        self._validate_loss_weighting()
+
+    def _validate_loss_weighting(self):
+        """Validate ``loss_weighting``.
+
+        A weight of exactly ``0`` is a supported way to drop that loss term from
+        the backward pass entirely (see ``_assemble_weighted_loss`` in
+        ``scripts/train.py``), but the weighting must still name both the ``MSE``
+        and ``CE`` terms, be non-negative, and leave at least one term active.
+
+        Raises:
+            ValueError: If a required term is missing, any weight is negative, or
+                all weights are zero (nothing to optimize).
+        """
+        required = {"MSE", "CE"}
+        missing = required - set(self.loss_weighting)
+        if missing:
+            raise ValueError(
+                f"loss_weighting must define weights for {sorted(required)}; missing "
+                f"{sorted(missing)}. Got {self.loss_weighting}."
+            )
+        negatives = {k: v for k, v in self.loss_weighting.items() if v < 0}
+        if negatives:
+            raise ValueError(f"loss_weighting values must be >= 0; got negative entries {negatives}.")
+        if all(v == 0 for v in self.loss_weighting.values()):
+            raise ValueError(
+                "loss_weighting has all-zero weights; there is nothing to optimize. Set a "
+                "non-zero weight for at least one loss term."
+            )
+
+    def _validate_running_best(self):
+        """Validate the running-best checkpoint config and resolve the driving metric.
+
+        The feature is enabled by ``running_best_count`` >= 1 (0 disables it, like
+        ``eval_freq``/``val_freq``). Sets ``self.running_best_metric_resolved`` to a concrete
+        metric ("eval_success" or "val_loss") when enabled. The ``running_best_metric`` /
+        ``running_best_count`` bounds are checked unconditionally so a bad value is caught even
+        when the feature is off.
+
+        Raises:
+            ValueError: If ``running_best_count`` < 0, ``running_best_metric`` is not one of the
+                allowed values, or the feature is enabled without a usable metric source.
+        """
+        allowed = {"auto", "eval_success", "val_loss"}
+        if self.running_best_metric not in allowed:
+            raise ValueError(
+                f"running_best_metric must be one of {sorted(allowed)}, got {self.running_best_metric!r}."
+            )
+        if self.running_best_count < 0:
+            raise ValueError(f"running_best_count must be >= 0, got {self.running_best_count}.")
+
+        if self.running_best_count == 0:
+            return
+
+        has_eval = self.env is not None and self.eval_freq > 0
+        has_val = self.val_freq > 0
+        if self.running_best_metric == "eval_success" and not has_eval:
+            raise ValueError(
+                "running_best_count >= 1 with running_best_metric='eval_success' requires a sim eval "
+                "source: set env and eval_freq > 0."
+            )
+        if self.running_best_metric == "val_loss" and not has_val:
+            raise ValueError(
+                "running_best_count >= 1 with running_best_metric='val_loss' requires val_freq > 0."
+            )
+        if self.running_best_metric == "auto" and not (has_eval or has_val):
+            raise ValueError(
+                "running_best_count >= 1 but no metric source is configured. Set eval_freq > 0 "
+                "with an env (for eval success rate), or val_freq > 0 (for validation loss)."
+            )
+        # Resolve "auto": prefer sim eval when available, else validation loss.
+        if self.running_best_metric == "auto":
+            self.running_best_metric_resolved = "eval_success" if has_eval else "val_loss"
+        else:
+            self.running_best_metric_resolved = self.running_best_metric
+
+        if not self.save_checkpoint:
+            warn(
+                "running_best_count >= 1 but save_checkpoint is False; only running-best "
+                "checkpoints will be saved, so resume granularity is limited to running-best steps."
+            )
 
     @classmethod
     def __get_path_fields__(cls) -> list[str]:
@@ -407,12 +507,15 @@ class TrainPipelineConfig(HubMixin):
         if config_file is None:
             return draccus.parse(cls, config_file, args=cli_args)
 
-        warn_deprecated_latency_fields(config_file)
-        warn_removed_policy_fields(config_file)
+        # Resolve $refs once and reuse — the warn helpers and the strip step
+        # would otherwise each walk the full ref tree from disk.
+        config_data = load_resolved_config_dict(config_file)
+        warn_deprecated_latency_fields_from_dict(config_data, config_file)
+        warn_removed_policy_fields_from_dict(config_data, config_file)
         # Strip deprecated/removed keys via a temp file rather than mutating the
         # source — `config_file` may be an HF cache symlink to a content-addressed
         # blob, where a rewrite would silently corrupt the cache.
-        tmp_config = load_stripped_config_to_tempfile(config_file)
+        tmp_config = write_stripped_config_to_tempfile(config_data)
         try:
             return draccus.parse(cls, str(tmp_config), args=cli_args)
         finally:

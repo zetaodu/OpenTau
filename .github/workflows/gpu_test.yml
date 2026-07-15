@@ -49,7 +49,9 @@ jobs:
     name: Run Pytest on GPU
     needs: start-runner
     runs-on: [g6.2xlarge]
-    timeout-minutes: 30
+    # 45 (not 30): the RoboCasa GPU test cold-downloads ~4.4G of kitchen asset packs onto
+    # the ephemeral runner before building a real scene; the rest of the suite is ~15 min.
+    timeout-minutes: 45
 
     container:
       image: nvidia/cuda:12.2.0-devel-ubuntu22.04
@@ -72,25 +74,36 @@ jobs:
 
       - name: Install dependencies
         run: |
-          uv sync --extra dev --extra libero
+          # --extra robocasa installs the RoboCasa sim (shuheng-liu/robocasa fork) so the
+          # @pytest.mark.gpu RoboCasa env test in tests/envs/test_robocasa.py can run instead
+          # of erroring with "robocasa is not installed"; it co-resolves with libero on the
+          # shared robosuite-master stack, so the resolved env for the other tests is unchanged.
+          uv sync --extra dev --extra libero --extra robocasa
 
       - name: Check GPU
         run: nvidia-smi
 
-      - name: Set up HuggingFace authentication
-        shell: bash
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: |
-          source .venv/bin/activate
-          hf auth login --token $HF_TOKEN
-
       - name: Run Tests
         shell: bash
+        # Authenticate via env vars instead of `hf auth login`: the CLI login does
+        # an eager whoami() call that can be rate-limited (429) and fail the job at
+        # setup. huggingface_hub reads HF_TOKEN / HUGGINGFACE_HUB_TOKEN with no
+        # network call, and the GPU tests need it (gated model weights, datasets).
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HUGGINGFACE_HUB_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           source .venv/bin/activate
-          mkdir -p /tmp/libero-assets/libero/libero
-          export LIBERO_CONFIG_PATH="$(pwd)/.github/assets/libero"
+          # Point LIBERO at the assets bundled inside the installed package (the
+          # fork's MANIFEST grafts bddl_files/init_files/assets) so the real-sim
+          # GPU test can build a genuine OffScreenRenderEnv. The .github/assets/libero
+          # config used by the mocked CPU tests points every path at an empty /tmp
+          # tree, which is fine for mocks but not for a real env build (it reads the
+          # bddl file via get_libero_path("bddl_files")).
+          export LIBERO_CONFIG_PATH=/tmp/libero-cfg
+          mkdir -p "$LIBERO_CONFIG_PATH"
+          touch "$LIBERO_CONFIG_PATH/config.yaml"  # pre-create so the LIBERO import skips its first-run input() prompt
+          python -c "from libero.libero import set_libero_default_path; set_libero_default_path()"
           pytest -m "gpu" -n 0 -v tests/
 
   stop-runner:

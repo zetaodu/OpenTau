@@ -31,19 +31,22 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F  # noqa: N812
-from einops import rearrange, repeat
+from einops import rearrange
 from torch import Tensor, nn
 from transformers import AutoProcessor, AutoTokenizer
 
 from opentau.configs.policies import PreTrainedConfig
 from opentau.configs.types import NormalizationMode
+from opentau.datasets.grounding.tokenizer_utils import ensure_loc_tokens
 from opentau.policies.normalize import Normalize, Unnormalize
+from opentau.policies.normalize import resolve_num_datasets as _num_datasets
 from opentau.policies.pi05.configuration_pi05 import PI05Config
 from opentau.policies.pi05.paligemma_with_expert import (
     PaliGemmaWithExpertConfig,
     PaliGemmaWithExpertModel,
 )
 from opentau.policies.pretrained import PreTrainedPolicy, T
+from opentau.policies.utils import PerSampleLoss, ce_per_sample, flow_matching_masked_mse
 from opentau.utils.accelerate_utils import get_proc_accelerator
 from opentau.utils.utils import get_safe_dtype
 
@@ -79,10 +82,7 @@ def _debug_tensor_stats(name: str, tensor: Tensor) -> None:
                 f"min={finite_data.min().item():.6f} max={finite_data.max().item():.6f}"
             )
         else:
-            msg = (
-                f"[OPENTAU_DEBUG_PI05_ACTION_STATS] {name}: "
-                f"shape={tuple(data.shape)} finite=0.000000"
-            )
+            msg = f"[OPENTAU_DEBUG_PI05_ACTION_STATS] {name}: shape={tuple(data.shape)} finite=0.000000"
     builtins.print(msg, flush=True)
 
 
@@ -274,6 +274,37 @@ def _combine_pi05_ce_losses(
     return config.fast_action_ce_weight * discrete_action_ce_loss + response_ce_loss
 
 
+def _combine_pi05_ce_per_sample(
+    config: PI05Config,
+    discrete_action_ce: PerSampleLoss | None,
+    response_ce: PerSampleLoss | None,
+    *,
+    batch_size: int,
+    device: torch.device,
+) -> PerSampleLoss:
+    """Combine per-sample CE parts without counting disabled FAST tokens."""
+    weight = config.fast_action_ce_weight
+    if discrete_action_ce is not None and weight == 0.0:
+        discrete_action_ce = None
+    elif discrete_action_ce is not None and weight != 1.0:
+        discrete_action_ce = PerSampleLoss(
+            sum=discrete_action_ce.sum * weight,
+            count=discrete_action_ce.count,
+        )
+
+    if discrete_action_ce is None:
+        combined = response_ce
+    elif response_ce is None:
+        combined = discrete_action_ce
+    else:
+        combined = discrete_action_ce + response_ce
+
+    if combined is None:
+        zeros = torch.zeros(batch_size, device=device)
+        return PerSampleLoss(sum=zeros, count=zeros.clone())
+    return combined
+
+
 def _labels_to_list(labels: Any, batch_size: int) -> list[Any] | None:
     if labels is None:
         return None
@@ -420,7 +451,9 @@ def _apply_ee_delta_action_representation(config: PI05Config, batch: dict[str, T
     return batch
 
 
-def _invert_ee_delta_action_representation(config: PI05Config, batch: dict[str, Tensor], actions: Tensor) -> Tensor:
+def _invert_ee_delta_action_representation(
+    config: PI05Config, batch: dict[str, Tensor], actions: Tensor
+) -> Tensor:
     if "state" not in batch or not config.action_delta_pose_slices:
         return actions
 
@@ -548,43 +581,73 @@ class PI05Policy(PreTrainedPolicy):
 
     config_class = PI05Config
     name = "pi05"
+    # forward() dispatches self.model via __call__, so nn.Module.compile() takes effect.
+    supports_torch_compile = True
 
     def __init__(
         self,
         config: PI05Config,
-        dataset_stats: dict[str, dict[str, Tensor]] | None = None,
+        per_dataset_stats: list[dict[str, dict[str, Tensor]]] | None = None,
+        dataset_names: list[str] | None = None,
     ):
         """Initializes the PI05Policy.
 
         Args:
-            config: Policy configuration class instance or None, in which case the default instantiation of
-                the configuration class is used.
-            dataset_stats: Dataset statistics to be used for normalization. If not passed here, it is expected
-                that they will be passed with a call to `load_state_dict` before the policy is used.
+            config: Policy configuration class instance.
+            per_dataset_stats: Ordered list of per-dataset stat dicts used to
+                fill the stacked Normalize/Unnormalize buffers.
+            dataset_names: Ordered list parallel to ``per_dataset_stats``.
         """
 
         super().__init__(config)
         config.validate_features()
         self.config = config
-        self.normalize_inputs = Normalize(config.input_features, config.normalization_mapping, dataset_stats)
+        num_datasets = _num_datasets(per_dataset_stats, dataset_names, config)
+        self.normalize_inputs = Normalize(
+            config.input_features,
+            config.normalization_mapping,
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
+        )
         self.normalize_targets = Normalize(
-            config.output_features, config.normalization_mapping, dataset_stats
+            config.output_features,
+            config.normalization_mapping,
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
         )
         self.normalize_discrete_actions = Normalize(
-            config.output_features, {"ACTION": NormalizationMode.MIN_MAX}, dataset_stats
+            config.output_features,
+            {"ACTION": NormalizationMode.MIN_MAX},
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
         )
         self.unnormalize_outputs = Unnormalize(
-            config.output_features, config.normalization_mapping, dataset_stats
+            config.output_features,
+            config.normalization_mapping,
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
         )
 
-        self.language_tokenizer = AutoTokenizer.from_pretrained("/data/TensorAuto_pi05_base/paligemma-3b-pt-224")
+        # The same PaliGemma tokenizer instance is shared with the inner
+        # `PI05FlowMatching`. The single `ensure_loc_tokens` call inside the
+        # inner ctor promotes the reserved <loc0000>..<loc1023> entries on
+        # both layers at once — no second load, no risk of revision drift.
+        self.language_tokenizer = AutoTokenizer.from_pretrained("google/paligemma-3b-pt-224")
 
         self.discrete_action_processor = AutoProcessor.from_pretrained(
-            "physical-intelligence/fast", trust_remote_code=True
+            config.discrete_action_tokenizer_path, trust_remote_code=True
         )
         # Get vocab size from processor
         discrete_action_vocab_size = getattr(self.discrete_action_processor, "vocab_size", None)
-        self.model = PI05FlowMatching(config, discrete_action_vocab_size=discrete_action_vocab_size)
+        self.model = PI05FlowMatching(
+            config,
+            discrete_action_vocab_size=discrete_action_vocab_size,
+            language_tokenizer=self.language_tokenizer,
+        )
 
         self.reset()
 
@@ -653,6 +716,10 @@ class PI05Policy(PreTrainedPolicy):
         # Now manually load and remap the state dict
         acc = get_proc_accelerator()
         is_main_process = acc.is_main_process if acc else True
+        # Populated inside the try block when skip_normalization_weights fires;
+        # used outside the try/except to gate the inf-buffer guard so the
+        # ValueError is not swallowed by the broad except below.
+        stripped_keys: frozenset[str] = frozenset()
         try:
             # Try to load the pytorch_model.bin or model.safetensors file
             if is_main_process:
@@ -703,18 +770,35 @@ class PI05Policy(PreTrainedPolicy):
             if remap_count > 0 and is_main_process:
                 print(f"Remapped {remap_count} state dict keys")
 
+            # Strip saved normalize/unnormalize buffers when the user opted in
+            # via config.skip_normalization_weights — see PreTrainedConfig and
+            # PreTrainedPolicy._strip_normalization_buffers_from_state_dict.
+            remapped_state_dict, stripped_keys = cls._strip_normalization_buffers_from_state_dict(
+                remapped_state_dict, model.config, is_main_process=is_main_process
+            )
+
             # Load the remapped state dict into the model
+            # Promote legacy single-dataset Normalize/Unnormalize buffers from
+            # `(*feat_shape,)` to the new `(1, *feat_shape)` stacked layout so pre-PR
+            # checkpoints load via `model.load_state_dict(...)`.
+            model._promote_legacy_norm_buffers_in_state_dict(remapped_state_dict)
             missing_keys, unexpected_keys = model.load_state_dict(remapped_state_dict, strict=False)
 
-            if missing_keys and is_main_process:
-                print(f"Missing keys when loading state dict: {len(missing_keys)} keys")
-                if len(missing_keys) <= 20:
-                    for key in missing_keys:
+            # Hide deliberately-stripped buffer keys from the missing-keys
+            # warning so the noisy log does not directly contradict the INFO
+            # logged just above. ``stripped_keys`` is empty when the flag is
+            # off, so this is a no-op for default loads.
+            unintended_missing = [key for key in missing_keys if key not in stripped_keys]
+
+            if unintended_missing and is_main_process:
+                print(f"Missing keys when loading state dict: {len(unintended_missing)} keys")
+                if len(unintended_missing) <= 20:
+                    for key in unintended_missing:
                         print(f"  - {key}")
                 else:
-                    for key in missing_keys[:20]:
+                    for key in unintended_missing[:20]:
                         print(f"  - {key}")
-                    print(f"  ... and {len(missing_keys) - 20} more")
+                    print(f"  ... and {len(unintended_missing) - 20} more")
 
             if unexpected_keys and is_main_process:
                 print(f"Unexpected keys when loading state dict: {len(unexpected_keys)} keys")
@@ -726,12 +810,17 @@ class PI05Policy(PreTrainedPolicy):
                         print(f"  - {key}")
                     print(f"  ... and {len(unexpected_keys) - 20} more")
 
-            if not missing_keys and not unexpected_keys and is_main_process:
+            if not unintended_missing and not unexpected_keys and is_main_process:
                 print("All keys loaded successfully!")
 
         except Exception as e:
             if is_main_process:
                 print(f"Warning: Could not remap state dict keys: {e}")
+
+        # Outside the try/except so the ValueError is not swallowed by the
+        # broad except above. The helper no-ops when ``stripped_keys`` is
+        # empty (flag was off or the try block bailed before the strip ran).
+        cls._assert_normalize_buffers_initialized(model, stripped_keys=stripped_keys)
 
         return model
 
@@ -852,7 +941,12 @@ class PI05Policy(PreTrainedPolicy):
             delay = torch.tensor(delay, dtype=torch.long, device=batch["state"].device)
             actions = self.sample_actions(batch, noise=noise, action_prefix=action_prefix, delay=delay)
             actions = rearrange(actions, "b c d -> c b d")
-            self._action_queue.extend(actions[delay:])
+            # Execute only the first n_action_steps of the predicted chunk, then
+            # re-query with fresh observations (receding horizon). The config guard
+            # (n_action_steps < chunk_size => max_delay == 0 => delay == 0) keeps this
+            # slice in range and exactly n_action_steps long; when n_action_steps ==
+            # chunk_size it clamps to actions[delay:] (unchanged behaviour).
+            self._action_queue.extend(actions[delay : delay + self.config.n_action_steps])
             assert len(self._action_queue) == self.config.n_action_steps, (
                 f"Action queue must have {self.config.n_action_steps} actions"
             )
@@ -887,7 +981,8 @@ class PI05Policy(PreTrainedPolicy):
             )
 
         raw_batch = batch
-        batch = self.normalize_inputs(batch)
+        dataset_index = self._resolve_dataset_index(batch)
+        batch = self.normalize_inputs(batch, dataset_index)
 
         images, img_masks = self.prepare_images(batch)
         lang_tokens, lang_masks = self.prepare_language(batch)
@@ -902,7 +997,7 @@ class PI05Policy(PreTrainedPolicy):
             actions_shape = (bsize, self.config.chunk_size, self.config.max_action_dim)
             action_prefix = torch.zeros(actions_shape, dtype=lang_tokens.dtype, device=lang_tokens.device)
         else:
-            if self.config.action_representation == "delta":
+            if self.config.action_representation != "absolute":
                 action_prefix = _apply_action_representation(
                     self.config,
                     {
@@ -911,7 +1006,7 @@ class PI05Policy(PreTrainedPolicy):
                     },
                 )["actions"]
             # normalize action_prefix and pad chunk dimension to config.chunk_size
-            action_prefix = self.normalize_targets({"actions": action_prefix})["actions"]
+            action_prefix = self.normalize_targets({"actions": action_prefix}, dataset_index)["actions"]
             action_prefix = F.pad(  # noop if chunk_size is already the same as action_prefix.shape[1]
                 action_prefix,
                 (0, 0, 0, self.config.chunk_size - action_prefix.shape[1]),
@@ -934,30 +1029,40 @@ class PI05Policy(PreTrainedPolicy):
         original_action_dim = self.config.action_feature.shape[0]
         actions = actions[:, :, :original_action_dim]
 
-        actions = self.unnormalize_outputs({"actions": actions})["actions"]
+        actions = self.unnormalize_outputs({"actions": actions}, dataset_index)["actions"]
         actions = _invert_action_representation(self.config, raw_batch, actions)
 
         return actions
 
     def forward(
-        self, batch: dict[str, Tensor], noise: Tensor | None = None, time: Tensor | None = None
-    ) -> dict[str, Tensor]:
+        self,
+        batch: dict[str, Tensor],
+        noise: Tensor | None = None,
+        time: Tensor | None = None,
+        return_per_sample: bool = False,
+    ) -> dict[str, Tensor | PerSampleLoss]:
         """Do a full training forward pass to compute the loss.
 
         Args:
             batch: Batch of data containing environment observations, actions, and targets.
             noise: Optional noise tensor.
             time: Optional time tensor.
+            return_per_sample: When True, additionally return per-sample ``MSE_per_sample``
+                / ``CE_per_sample`` (:class:`PerSampleLoss`) so the validation loop can
+                bucket the loss by ``(dataset, control_mode)`` provenance. The scalar
+                ``MSE``/``CE`` are unchanged, so the training path is unaffected.
 
         Returns:
-            A dictionary containing the loss components ("MSE" and "CE").
+            A dictionary with the loss components ("MSE" and "CE"), plus
+            "MSE_per_sample"/"CE_per_sample" when ``return_per_sample`` is True.
         """
+        dataset_index = self._resolve_dataset_index(batch)
         batch = _apply_action_representation(self.config, batch)
-        batch = self.normalize_inputs(batch)
+        batch = self.normalize_inputs(batch, dataset_index)
         batch = _apply_pi05_input_ablations(self.config, batch)
         if self.config.include_discrete_actions_in_prefix:
-            batch["discrete_actions"] = self.normalize_discrete_actions(dict(batch))["actions"]
-        batch = self.normalize_targets(batch)
+            batch["discrete_actions"] = self.normalize_discrete_actions(dict(batch), dataset_index)["actions"]
+        batch = self.normalize_targets(batch, dataset_index)
 
         if _should_debug_pi05_once("policy_forward_actions"):
             _debug_tensor_stats("policy.normalized_actions", batch["actions"])
@@ -993,7 +1098,10 @@ class PI05Policy(PreTrainedPolicy):
         )  # in actions_is_pad we have False for real actions and True for padded actions
 
         state = self.prepare_state(batch) if self.config.state_type == "continuous" else None
-        losses = self.model.forward(
+        # Call via __call__ (not .forward) so an in-place torch.compile of
+        # self.model (see PreTrainedPolicy.maybe_compile_for_training) is
+        # actually dispatched; a direct .forward() bypasses the compiled call.
+        losses = self.model(
             images,
             img_masks,
             lang_tokens,
@@ -1009,13 +1117,19 @@ class PI05Policy(PreTrainedPolicy):
             state=state,
             alignment_source_labels=batch.get(self.config.embedding_alignment_source_key),
             alignment_group_labels=batch.get("response"),
+            real_action_dim=batch.get("real_action_dim"),
+            return_per_sample=return_per_sample,
         )
 
-        mse_loss = losses["MSE"]
-        ce_loss = losses["CE"]
-        align_loss = losses["ALIGN"]
-
-        return {"MSE": mse_loss, "CE": ce_loss, "ALIGN": align_loss}
+        out: dict[str, Tensor | PerSampleLoss] = {
+            "MSE": losses["MSE"],
+            "CE": losses["CE"],
+            "ALIGN": losses["ALIGN"],
+        }
+        if return_per_sample:
+            out["MSE_per_sample"] = losses["MSE_per_sample"]
+            out["CE_per_sample"] = losses["CE_per_sample"]
+        return out
 
     def prepare_state(self, batch: dict[str, Tensor]) -> Tensor:
         """Prepares the continuous state tensor, padding or truncating to max_state_dim.
@@ -1257,12 +1371,36 @@ class PI05FlowMatching(nn.Module):
     └──────────────────────────────────────────┘
     """
 
-    def __init__(self, config: PI05Config, discrete_action_vocab_size: int | None = None):
+    # Fixed modality slots indexing the learnable modality embedding added on
+    # top of each token embedding when ``config.use_modality_embedding`` is set
+    # (see ``embed_prefix`` / ``embed_suffix``). The first five live in VLM
+    # hidden space (prefix tokens); the action expert is embedded separately in
+    # ``proj_width`` space. Slots are fixed (not a running counter over present
+    # blocks) so a modality gets the same embedding whether or not optional
+    # blocks (state, response, discrete actions) appear in a given batch.
+    _MODALITY_VISION = 0
+    _MODALITY_LANGUAGE = 1
+    _MODALITY_STATE = 2
+    _MODALITY_RESPONSE = 3
+    _MODALITY_DISCRETE_ACTION = 4
+    _NUM_PREFIX_MODALITIES = 5
+
+    def __init__(
+        self,
+        config: PI05Config,
+        discrete_action_vocab_size: int | None = None,
+        language_tokenizer: AutoTokenizer | None = None,
+    ):
         """Initializes the PI05FlowMatching model.
 
         Args:
             config: Model configuration.
             discrete_action_vocab_size: Size of the discrete action vocabulary.
+            language_tokenizer: Optional pre-loaded PaliGemma tokenizer to share
+                with the enclosing `PI05Policy`. When ``None`` (e.g. unit tests
+                that construct the inner module directly) the tokenizer is
+                loaded here. Either way, the same instance is used by both
+                layers, and `ensure_loc_tokens` runs once.
         """
         super().__init__()
         self.config = config
@@ -1288,7 +1426,28 @@ class PI05FlowMatching(nn.Module):
         self.time_mlp_in = nn.Linear(self.config.proj_width, self.config.proj_width)
         self.time_mlp_out = nn.Linear(self.config.proj_width, self.config.proj_width)
 
-        self.language_tokenizer = AutoTokenizer.from_pretrained("/data/TensorAuto_pi05_base/paligemma-3b-pt-224")
+        # Optional modality-specific learnable embedding added on top of the
+        # token embeddings (layered over RoPE — see ``config.use_modality_embedding``).
+        # Prefix tokens live in VLM hidden space; the action expert lives in
+        # ``proj_width`` space, so they get separate tables. Both are zero-init
+        # so turning the feature on for an existing checkpoint is a no-op at step 0.
+        if self.config.use_modality_embedding:
+            vlm_hidden_size = self.paligemma_with_expert.config.paligemma_config.text_config.hidden_size
+            self.modality_embedding = nn.Embedding(self._NUM_PREFIX_MODALITIES, vlm_hidden_size)
+            self.action_modality_embedding = nn.Embedding(1, self.config.proj_width)
+            nn.init.zeros_(self.modality_embedding.weight)
+            nn.init.zeros_(self.action_modality_embedding.weight)
+
+        if language_tokenizer is None:
+            language_tokenizer = AutoTokenizer.from_pretrained("google/paligemma-3b-pt-224")
+        self.language_tokenizer = language_tokenizer
+        # PaliGemma reserves <loc0000>..<loc1023> at IDs 256000..257023, but
+        # the bare HF tokenizer does not register them as added/special
+        # tokens — a string "<loc0000>" otherwise BPE-fragments into seven
+        # pieces. This call promotes the reserved entries to single-token
+        # match mode (no new IDs, no embedding resize on PaliGemma) and
+        # mutates the shared tokenizer instance for `PI05Policy` too.
+        ensure_loc_tokens(self.language_tokenizer)
 
     def sample_noise(self, shape: tuple[int, ...], device: torch.device | str) -> Tensor:
         """Samples Gaussian noise.
@@ -1335,7 +1494,7 @@ class PI05FlowMatching(nn.Module):
         discrete_actions: Tensor | None = None,
         discrete_action_masks: Tensor | None = None,
         state: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor, Tensor]:
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Embed images with SigLIP and language tokens with embedding layer to prepare
         for PaliGemma transformer processing.
 
@@ -1362,11 +1521,19 @@ class PI05FlowMatching(nn.Module):
                 - embs: Concatenated embeddings tensor.
                 - pad_masks: Concatenated padding masks tensor.
                 - att_masks: Attention masks tensor.
+                - segment_ids: Per-token modality slot tensor (shape matches
+                  ``pad_masks``). Used to add the modality-specific embedding
+                  on top of ``embs`` when ``config.use_modality_embedding`` is
+                  set; also returned for downstream/diagnostic use.
         """
         # TODO: avoid list in python and torch.cat ; prefer pre-allocation with torch.empty
         embs = []
         pad_masks = []
         att_masks = []
+        # Per-token modality slot, parallel to ``att_masks``. Only consumed when
+        # ``config.use_modality_embedding`` is set, to add the learnable
+        # modality embedding on top of the token embeddings (see end of method).
+        segment_ids = []
 
         # TODO: remove for loop
         for (
@@ -1388,6 +1555,7 @@ class PI05FlowMatching(nn.Module):
 
             # Create attention masks so that image tokens attend to each other
             att_masks += [0] * num_img_embs
+            segment_ids += [self._MODALITY_VISION] * num_img_embs
 
         lang_emb = self.paligemma_with_expert.embed_language_tokens(lang_tokens)
 
@@ -1401,6 +1569,7 @@ class PI05FlowMatching(nn.Module):
         # full attention between image and language inputs
         num_lang_embs = lang_emb.shape[1]
         att_masks += [0] * num_lang_embs
+        segment_ids += [self._MODALITY_LANGUAGE] * num_lang_embs
 
         if self.config.state_type == "continuous" and state is not None:
             state_indicator_ids = self.language_tokenizer.encode("State: ", add_special_tokens=False)
@@ -1413,6 +1582,7 @@ class PI05FlowMatching(nn.Module):
             embs.append(state_indicator_emb)
             pad_masks.append(state_indicator_mask)
             att_masks += [0] * state_indicator_emb.shape[1]
+            segment_ids += [self._MODALITY_STATE] * state_indicator_emb.shape[1]
 
             state_emb = self.state_proj(state.to(dtype=_preferred_dtype()))
             state_emb = rearrange(state_emb, "b d -> b 1 d")
@@ -1421,6 +1591,7 @@ class PI05FlowMatching(nn.Module):
             embs.append(state_emb)
             pad_masks.append(state_mask)
             att_masks += [0]  # full attention with images and language
+            segment_ids += [self._MODALITY_STATE]
 
             state_end_indicator_ids = self.language_tokenizer.encode(":\n", add_special_tokens=False)
             state_end_indicator_tokens = torch.tensor(
@@ -1436,6 +1607,7 @@ class PI05FlowMatching(nn.Module):
             embs.append(state_end_indicator_emb)
             pad_masks.append(state_end_indicator_mask)
             att_masks += [0] * state_end_indicator_emb.shape[1]
+            segment_ids += [self._MODALITY_STATE] * state_end_indicator_emb.shape[1]
 
         if self.config.predict_response:
             response_indicator_ids = self.language_tokenizer.encode("Response: ", add_special_tokens=False)
@@ -1452,6 +1624,7 @@ class PI05FlowMatching(nn.Module):
             embs.append(response_indicator_emb)
             pad_masks.append(response_indicator_mask)
             att_masks += [1] * response_indicator_emb.shape[1]
+            segment_ids += [self._MODALITY_RESPONSE] * response_indicator_emb.shape[1]
 
         if response_tokens is not None:
             response_emb = self.paligemma_with_expert.embed_language_tokens(response_tokens)
@@ -1466,6 +1639,7 @@ class PI05FlowMatching(nn.Module):
             # full attention between image, language and response inputs
             num_response_embs = response_emb.shape[1]
             att_masks += [1] * num_response_embs
+            segment_ids += [self._MODALITY_RESPONSE] * num_response_embs
 
         if discrete_actions is not None:
             discrete_action_indicator_ids = self.language_tokenizer.encode(
@@ -1486,18 +1660,29 @@ class PI05FlowMatching(nn.Module):
             embs.append(discrete_action_indicator_emb)
             pad_masks.append(discrete_action_indicator_mask)
             att_masks += [1] * discrete_action_indicator_emb.shape[1]
+            segment_ids += [self._MODALITY_DISCRETE_ACTION] * discrete_action_indicator_emb.shape[1]
 
             discrete_action_emb = self.paligemma_with_expert.embed_discrete_actions(discrete_actions)
             embs.append(discrete_action_emb.to(dtype=_preferred_dtype()))
             pad_masks.append(discrete_action_masks)
             att_masks += [1] * discrete_action_emb.shape[1]
+            segment_ids += [self._MODALITY_DISCRETE_ACTION] * discrete_action_emb.shape[1]
 
         embs = torch.cat(embs, dim=1)
         pad_masks = torch.cat(pad_masks, dim=1)
         att_masks = torch.tensor(att_masks, dtype=torch.bool, device=pad_masks.device)
         att_masks = att_masks[None, :].expand(bsize, len(att_masks))
+        segment_ids = torch.tensor(segment_ids, dtype=torch.long, device=pad_masks.device)
+        segment_ids = segment_ids[None, :].expand(bsize, segment_ids.shape[0])
 
-        return embs, pad_masks, att_masks
+        # Add the learnable, modality-specific embedding on top of the token
+        # embeddings (layered over the existing RoPE positions, not a
+        # replacement). Zero-initialized, so this is a no-op until trained.
+        if self.config.use_modality_embedding:
+            modality_emb = self.modality_embedding(segment_ids)
+            embs = embs + modality_emb.to(dtype=embs.dtype)
+
+        return embs, pad_masks, att_masks, segment_ids
 
     def embed_suffix(self, noisy_actions: Tensor, timestep: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Embed noisy_actions, timestep to prepare for Expert Gemma processing.
@@ -1539,6 +1724,12 @@ class PI05FlowMatching(nn.Module):
         time_emb = time_emb.to(dtype=dtype)
         adarms_cond = time_mlp_func(time_emb)
 
+        # Add the learnable action-expert modality embedding (its own modality,
+        # in proj_width space), matching the prefix modality embedding in
+        # ``embed_prefix``. Zero-initialized, so a no-op until trained.
+        if self.config.use_modality_embedding:
+            action_emb = action_emb + self.action_modality_embedding.weight.to(dtype=action_emb.dtype)
+
         # Add to input tokens
         embs.append(action_emb)
 
@@ -1546,8 +1737,12 @@ class PI05FlowMatching(nn.Module):
         action_mask = torch.ones(bsize, action_dim, dtype=torch.bool, device=device)
         pad_masks.append(action_mask)
 
-        # Set attention masks so that image, language and state inputs do not attend to action tokens
-        att_masks += [1] + ([0] * (self.config.n_action_steps - 1))
+        # Set attention masks so that image, language and state inputs do not attend to action tokens.
+        # The action block spans the full chunk_size (= the noise/x_t length, here and in the
+        # training forward); n_action_steps is the execution horizon applied later in select_action,
+        # not the number of action tokens. Using n_action_steps here would mismatch the chunk_size-
+        # length pad mask and crash make_att_2d_masks when n_action_steps < chunk_size.
+        att_masks += [1] + ([0] * (self.config.chunk_size - 1))
 
         embs = torch.cat(embs, dim=1)
         pad_masks = torch.cat(pad_masks, dim=1)
@@ -1573,7 +1768,9 @@ class PI05FlowMatching(nn.Module):
         state: Tensor | None = None,
         alignment_source_labels: Any = None,
         alignment_group_labels: Any = None,
-    ) -> dict[str, Tensor]:
+        real_action_dim: Tensor | None = None,
+        return_per_sample: bool = False,
+    ) -> dict[str, Tensor | PerSampleLoss]:
         """Do a full training forward pass and compute the loss.
 
         Args:
@@ -1599,7 +1796,7 @@ class PI05FlowMatching(nn.Module):
             A dictionary containing the loss components ("MSE" and "CE").
         """
         # Run VLM first to get key value cache
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+        prefix_embs, prefix_pad_masks, prefix_att_masks, _ = self.embed_prefix(
             images,
             img_masks,
             lang_tokens,
@@ -1667,9 +1864,12 @@ class PI05FlowMatching(nn.Module):
         action_expert_position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
 
         # stop gradient to avoid backpropagating from action expert to VLM
-        for layer_idx in past_key_values:
-            past_key_values[layer_idx]["key_states"] = past_key_values[layer_idx]["key_states"].detach()
-            past_key_values[layer_idx]["value_states"] = past_key_values[layer_idx]["value_states"].detach()
+        if self.config.knowledge_insulation:
+            for layer_idx in past_key_values:
+                past_key_values[layer_idx]["key_states"] = past_key_values[layer_idx]["key_states"].detach()
+                past_key_values[layer_idx]["value_states"] = past_key_values[layer_idx][
+                    "value_states"
+                ].detach()
 
         (_, suffix_out), _ = self.paligemma_with_expert.forward(
             attention_mask=action_expert_2d_attention_mask,
@@ -1682,7 +1882,10 @@ class PI05FlowMatching(nn.Module):
         )
 
         # compute mse loss for velocity
-        suffix_out = suffix_out[:, -self.config.n_action_steps :]
+        # Supervise the whole chunk the model was trained to predict. n_action_steps
+        # is the inference-time execution horizon only and must not truncate the
+        # training target (chunk_size is the prediction horizon).
+        suffix_out = suffix_out[:, -self.config.chunk_size :]
         # Original openpi code, upcast attention output
         v_t = self.action_out_proj(suffix_out)
         v_t = v_t.to(dtype=torch.float32)
@@ -1693,28 +1896,19 @@ class PI05FlowMatching(nn.Module):
             _debug_tensor_stats("model.u_t_target", u_t)
             _debug_tensor_stats("model.v_t_prediction", v_t)
 
-        mse_loss = F.mse_loss(u_t, v_t, reduction="none")
-
-        # mask out frozen actions and padded actions
-        postfix_mask = rearrange(
-            torch.logical_not(prefix_mask), "b c -> b c 1"
-        )  # 0 for frozen actions, 1 for non-frozen actions
-
-        if actions_is_pad is not None:
-            in_episode_bound = ~actions_is_pad
-            in_episode_bound = rearrange(
-                in_episode_bound, "b c -> b c 1"
-            )  # 0 for padded actions, 1 for non-padded actions
-            postfix_mask = torch.logical_and(postfix_mask, in_episode_bound)
-
-        mse_loss = mse_loss * postfix_mask
-
-        # Remove padding
-        mse_loss = mse_loss[:, :, : self.config.max_action_dim]
-
-        # Do not include frozen actions and padded actions in the mean loss calculation
-        postfix_mask_expanded = repeat(postfix_mask, "b c 1 -> b c d", d=mse_loss.shape[-1])
-        mse_loss = mse_loss.sum() / (postfix_mask_expanded.sum() + 1e-8)
+        # Shared masked-MSE reduction: AND-s frozen-prefix, timestep-pad, and
+        # dim-pad masks together and divides by the unmasked-slot count. See
+        # ``opentau.policies.utils.flow_matching_masked_mse`` for the full spec.
+        mse_result = flow_matching_masked_mse(
+            u_t=u_t,
+            v_t=v_t,
+            max_action_dim=self.config.max_action_dim,
+            prefix_mask=prefix_mask,
+            actions_is_pad=actions_is_pad,
+            real_action_dim=real_action_dim,
+            return_per_sample=return_per_sample,
+        )
+        mse_loss, mse_per_sample = mse_result if return_per_sample else (mse_result, None)
 
         # compute cross entropy loss for discrete actions
         if discrete_actions is not None:
@@ -1739,10 +1933,16 @@ class PI05FlowMatching(nn.Module):
             discrete_action_is_pad = ~discrete_action_masks  # convert into format where value for pad is True
             discrete_action_ce_loss = discrete_action_ce_loss * ~discrete_action_is_pad
 
+            # Per-sample CE numerator/denominator over valid tokens, for the val breakdown.
+            discrete_action_ce_per_sample = (
+                ce_per_sample(discrete_action_ce_loss, ~discrete_action_is_pad) if return_per_sample else None
+            )
+
             # compute mean
             discrete_action_ce_loss = discrete_action_ce_loss.mean()
         else:
             discrete_action_ce_loss = torch.tensor(0.0, device=mse_loss.device)
+            discrete_action_ce_per_sample = None
 
         # compute cross entropy loss for response language only when pedict_response is set to true
         if self.config.predict_response:
@@ -1771,10 +1971,18 @@ class PI05FlowMatching(nn.Module):
             # helps to control loss for response tokens in case of robotic data and VQA data
             response_ce_loss = response_ce_loss * ~response_is_pad[:, response_slice]
 
+            # Per-sample response CE (valid tokens only) for the val breakdown.
+            response_ce_per_sample = (
+                ce_per_sample(response_ce_loss, ~response_is_pad[:, response_slice])
+                if return_per_sample
+                else None
+            )
+
             # compute mean
             response_ce_loss = response_ce_loss.mean()
         else:
             response_ce_loss = torch.tensor(0.0, device=mse_loss.device)
+            response_ce_per_sample = None
 
         ce_loss = _combine_pi05_ce_losses(self.config, discrete_action_ce_loss, response_ce_loss)
         align_loss = _compute_embedding_alignment_loss(
@@ -1784,7 +1992,21 @@ class PI05FlowMatching(nn.Module):
             group_labels=alignment_group_labels,
             config=self.config,
         )
-        return {"MSE": mse_loss, "CE": ce_loss, "ALIGN": align_loss}
+        out: dict[str, Tensor | PerSampleLoss] = {
+            "MSE": mse_loss,
+            "CE": ce_loss,
+            "ALIGN": align_loss,
+        }
+        if return_per_sample:
+            out["MSE_per_sample"] = mse_per_sample
+            out["CE_per_sample"] = _combine_pi05_ce_per_sample(
+                self.config,
+                discrete_action_ce_per_sample,
+                response_ce_per_sample,
+                batch_size=actions.shape[0],
+                device=actions.device,
+            )
+        return out
 
     def sample_actions(
         self,
@@ -1820,7 +2042,7 @@ class PI05FlowMatching(nn.Module):
             actions_shape = (bsize, self.config.chunk_size, self.config.max_action_dim)
             noise = self.sample_noise(actions_shape, device)
 
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+        prefix_embs, prefix_pad_masks, prefix_att_masks, _ = self.embed_prefix(
             images,
             img_masks,
             lang_tokens,
@@ -1938,7 +2160,10 @@ class PI05FlowMatching(nn.Module):
             adarms_cond=[None, adarms_cond],
         )
         suffix_out = outputs_embeds[1]
-        suffix_out = suffix_out[:, -self.config.n_action_steps :]
+        # Denoise the full chunk_size chunk so v_t matches x_t in the Euler step.
+        # n_action_steps (execution horizon) is applied later in select_action, not
+        # at decode time.
+        suffix_out = suffix_out[:, -self.config.chunk_size :]
         v_t = self.action_out_proj(suffix_out)
         v_t = v_t.to(dtype=torch.float32)
         return v_t

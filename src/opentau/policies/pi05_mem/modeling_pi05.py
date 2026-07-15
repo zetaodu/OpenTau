@@ -41,20 +41,23 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F  # noqa: N812
-from einops import rearrange, repeat
+from einops import rearrange, reduce, repeat
 from torch import Tensor, nn
 from transformers import AutoProcessor, AutoTokenizer
 
 from opentau.configs.policies import PreTrainedConfig
 from opentau.configs.types import NormalizationMode
 from opentau.policies.normalize import Normalize, Unnormalize
+from opentau.policies.normalize import resolve_num_datasets as _num_datasets
 from opentau.policies.pi05.paligemma_with_expert import (
     PaliGemmaWithExpertConfig,
     PaliGemmaWithExpertModel,
 )
 from opentau.policies.pi05_mem.configuration_pi05 import PI05MemConfig
-from opentau.policies.pi05_mem.video_encoder import SpaceTimeSiglipVideoEncoder
+from opentau.policies.pi05_mem.rldx_video_encoder import RLDXVideoEncoder
+from opentau.policies.pi07.video_encoder import SpaceTimeSiglipVideoEncoder
 from opentau.policies.pretrained import PreTrainedPolicy, T
+from opentau.policies.utils import PerSampleLoss, ce_per_sample, flow_matching_masked_mse
 from opentau.utils.accelerate_utils import get_proc_accelerator
 from opentau.utils.utils import get_safe_dtype
 
@@ -147,6 +150,116 @@ def make_att_2d_masks(
     return att_2d_masks
 
 
+def build_mrope_prefix_positions(
+    seg_masks: list[Tensor],
+    seg_is_video: list[bool],
+    grid: int,
+) -> Tensor:
+    """Build interleaved-MRoPE (t, h, w) position ids for the prefix.
+
+    The prefix is a concatenation of ordered segments (videos, language,
+    state, optionally discrete actions). Each segment is either a square video
+    patch grid or a run of text-style tokens:
+
+    * **Video segment** (``grid * grid`` row-major patches): all patches share
+      a single temporal index ``t = base`` (the encoder collapses history into
+      one current frame, so there is no per-token time axis), and receive 2-D
+      spatial positions ``h = base + row`` / ``w = base + col``. A present
+      video advances the running cursor by ``grid`` (= ``max(row, col) + 1``),
+      matching Qwen-style "text resumes after the vision block" continuity. A
+      padded (absent) video advances nothing.
+    * **Text segment**: ``t == h == w``, incrementing by 1 per *real* (non-pad)
+      token, so MRoPE degenerates to ordinary 1-D RoPE here.
+
+    The per-sample cursor mirrors the ``cumsum(pad_masks) - 1`` progression of
+    the 1-D path, but a video block consumes ``grid`` position units instead of
+    ``grid * grid``.
+
+    Args:
+        seg_masks: Per-segment bool pad masks, each ``[B, seg_len]``, in prefix
+            order (``True`` = real token).
+        seg_is_video: Parallel list flagging which segments are video grids.
+        grid: Side length of the (square) video patch grid.
+
+    Returns:
+        ``[3, B, L]`` long tensor of (temporal, height, width) positions.
+    """
+    device = seg_masks[0].device
+    bsize = seg_masks[0].shape[0]
+    cur = torch.zeros(bsize, dtype=torch.long, device=device)  # next free scalar position per sample
+
+    # Row-major (h, w) indices for a single video block.
+    patch_idx = torch.arange(grid * grid, device=device)
+    rows = torch.div(patch_idx, grid, rounding_mode="floor")  # [grid*grid]
+    cols = patch_idx % grid  # [grid*grid]
+
+    blocks: list[Tensor] = []  # each [3, B, seg_len]
+    for mask, is_video in zip(seg_masks, seg_is_video, strict=True):
+        seg_len = mask.shape[1]
+        if is_video:
+            present = mask[:, 0].long()  # [B] — 1 where the whole grid is real
+            base = cur[:, None]  # [B, 1]
+            t = base.expand(bsize, seg_len)
+            h = base + rows[None, :]
+            w = base + cols[None, :]
+            blocks.append(torch.stack([t, h, w], dim=0))  # [3, B, seg_len]
+            cur = cur + present * grid
+        else:
+            # Real tokens get cur, cur+1, ...; padded tokens repeat the prior
+            # value (masked out downstream), matching cumsum(pad_masks) - 1.
+            local = torch.cumsum(mask.long(), dim=1) - 1  # [B, seg_len]
+            pos = cur[:, None] + local
+            blocks.append(repeat(pos, "b l -> three b l", three=3))
+            cur = cur + reduce(mask.long(), "b l -> b", "sum")
+
+    return torch.cat(blocks, dim=2)  # [3, B, L]
+
+
+def mrope_suffix_position_ids(
+    prefix_position_ids: Tensor,
+    prefix_pad_masks: Tensor,
+    suffix_pad_masks: Tensor,
+    num_cross_att_tokens: int,
+) -> Tensor:
+    """Text-style interleaved-MRoPE positions for the action-expert suffix.
+
+    The suffix continues from the position right after the prefix region the
+    expert cross-attends to: ``offset = max(real prefix positions over the
+    cross region) + 1`` per sample. Suffix tokens are text-style
+    (``t == h == w``), so this is the 1-D ``offset + cumsum(pad) - 1``
+    progression broadcast to all three axes.
+
+    Only *real* (non-pad) prefix tokens contribute to the offset. This matters
+    because a padded prefix token's position is not "right after the real
+    content": an absent video does not advance the cursor yet its patch block
+    still carries ``h/w = base..base+grid-1`` (see ``build_mrope_prefix_positions``),
+    and a padded text/state token repeats a prior position. Masking padded
+    tokens out of the max makes ``offset`` equal the MRoPE cursor after the
+    cross region (real-token max + 1), so the suffix continues with no position
+    gap. Note this is NOT the 1-D path's token-count ``sum(pad_masks)``: a video
+    block compacts ``grid*grid`` patches into ``grid`` position units, so the
+    two schemes' offsets differ whenever the cross region contains video.
+
+    Args:
+        prefix_position_ids: ``[3, B, L]`` prefix MRoPE positions.
+        prefix_pad_masks: ``[B, L]`` bool prefix pad mask (``True`` = real).
+        suffix_pad_masks: ``[B, Ls]`` bool suffix pad mask.
+        num_cross_att_tokens: Number of leading prefix tokens cached for cross
+            attention (the region the suffix offset continues from).
+
+    Returns:
+        ``[3, B, Ls]`` long tensor of suffix positions.
+    """
+    cross = prefix_position_ids[:, :, :num_cross_att_tokens]  # [3, B, num_cross]
+    cross_pad = prefix_pad_masks[:, :num_cross_att_tokens]  # [B, num_cross]
+    # Exclude padded tokens from the max so absent videos / padded text don't
+    # push the offset past the real content. All-padded cross region -> -1 -> 0.
+    real = torch.where(cross_pad[None], cross, torch.full_like(cross, -1))  # [3, B, num_cross]
+    offset = reduce(real, "a b n -> b", "max")[:, None] + 1  # [B, 1]
+    scalar = offset + torch.cumsum(suffix_pad_masks, dim=1) - 1  # [B, Ls]
+    return repeat(scalar, "b l -> three b l", three=3)
+
+
 def resize_with_pad(img: Tensor, width: int, height: int, pad_value: int = -1) -> Tensor:
     """Resizes an image to fit within the specified dimensions while maintaining aspect ratio,
     and pads the remaining area.
@@ -223,26 +336,46 @@ class PI05MemPolicy(PreTrainedPolicy):
     def __init__(
         self,
         config: PI05MemConfig,
-        dataset_stats: dict[str, dict[str, Tensor]] | None = None,
+        per_dataset_stats: list[dict[str, dict[str, Tensor]]] | None = None,
+        dataset_names: list[str] | None = None,
     ):
         super().__init__(config)
         config.validate_features()
         self.config = config
-        self.normalize_inputs = Normalize(config.input_features, config.normalization_mapping, dataset_stats)
+        num_datasets = _num_datasets(per_dataset_stats, dataset_names, config)
+        self.normalize_inputs = Normalize(
+            config.input_features,
+            config.normalization_mapping,
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
+        )
         self.normalize_targets = Normalize(
-            config.output_features, config.normalization_mapping, dataset_stats
+            config.output_features,
+            config.normalization_mapping,
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
         )
         self.normalize_discrete_actions = Normalize(
-            config.output_features, {"ACTION": NormalizationMode.MIN_MAX}, dataset_stats
+            config.output_features,
+            {"ACTION": NormalizationMode.MIN_MAX},
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
         )
         self.unnormalize_outputs = Unnormalize(
-            config.output_features, config.normalization_mapping, dataset_stats
+            config.output_features,
+            config.normalization_mapping,
+            per_dataset_stats=per_dataset_stats,
+            dataset_names=dataset_names,
+            num_datasets=num_datasets,
         )
 
         self.language_tokenizer = AutoTokenizer.from_pretrained("google/paligemma-3b-pt-224")
 
         self.discrete_action_processor = AutoProcessor.from_pretrained(
-            "physical-intelligence/fast", trust_remote_code=True
+            config.discrete_action_tokenizer_path, trust_remote_code=True
         )
         discrete_action_vocab_size = getattr(self.discrete_action_processor, "vocab_size", None)
         self.model = PI05MemFlowMatching(config, discrete_action_vocab_size=discrete_action_vocab_size)
@@ -293,6 +426,10 @@ class PI05MemPolicy(PreTrainedPolicy):
 
         acc = get_proc_accelerator()
         is_main_process = acc.is_main_process if acc else True
+        # Populated inside the try block when skip_normalization_weights fires;
+        # used outside the try/except to gate the inf-buffer guard so the
+        # ValueError is not swallowed by the broad except below.
+        stripped_keys: frozenset[str] = frozenset()
         try:
             if is_main_process:
                 logging.info("Loading model from: %s", pretrained_name_or_path)
@@ -340,14 +477,33 @@ class PI05MemPolicy(PreTrainedPolicy):
             if remap_count > 0 and is_main_process:
                 logging.info("Remapped %d state dict keys", remap_count)
 
+            # Promote legacy single-dataset Normalize/Unnormalize buffers from
+            # `(*feat_shape,)` to the new `(1, *feat_shape)` stacked layout so pre-PR
+            # checkpoints load via `model.load_state_dict(...)`. Always run
+            # (outside the `if remap_count > 0` block) — promotion is needed
+            # whether or not any other keys were renamed.
+            model._promote_legacy_norm_buffers_in_state_dict(remapped_state_dict)
+
+            # Strip saved normalize/unnormalize buffers when the user opted in
+            # via config.skip_normalization_weights — see PreTrainedConfig and
+            # PreTrainedPolicy._strip_normalization_buffers_from_state_dict.
+            remapped_state_dict, stripped_keys = cls._strip_normalization_buffers_from_state_dict(
+                remapped_state_dict, model.config, is_main_process=is_main_process
+            )
             missing_keys, unexpected_keys = model.load_state_dict(remapped_state_dict, strict=False)
 
-            if missing_keys and is_main_process:
-                logging.warning("Missing keys when loading state dict: %d keys", len(missing_keys))
-                for key in missing_keys[:20]:
+            # Hide deliberately-stripped buffer keys from the missing-keys
+            # warning so the noisy WARNING does not directly contradict the
+            # INFO logged just above. ``stripped_keys`` is empty when the
+            # flag is off, so this is a no-op for default loads.
+            unintended_missing = [key for key in missing_keys if key not in stripped_keys]
+
+            if unintended_missing and is_main_process:
+                logging.warning("Missing keys when loading state dict: %d keys", len(unintended_missing))
+                for key in unintended_missing[:20]:
                     logging.warning("  - %s", key)
-                if len(missing_keys) > 20:
-                    logging.warning("  ... and %d more", len(missing_keys) - 20)
+                if len(unintended_missing) > 20:
+                    logging.warning("  ... and %d more", len(unintended_missing) - 20)
 
             if unexpected_keys and is_main_process:
                 logging.warning("Unexpected keys when loading state dict: %d keys", len(unexpected_keys))
@@ -356,12 +512,17 @@ class PI05MemPolicy(PreTrainedPolicy):
                 if len(unexpected_keys) > 20:
                     logging.warning("  ... and %d more", len(unexpected_keys) - 20)
 
-            if not missing_keys and not unexpected_keys and is_main_process:
+            if not unintended_missing and not unexpected_keys and is_main_process:
                 logging.info("All keys loaded successfully!")
 
         except Exception as e:
             if is_main_process:
                 logging.warning("Could not remap state dict keys: %s", e)
+
+        # Outside the try/except so the ValueError is not swallowed by the
+        # broad except above. The helper no-ops when ``stripped_keys`` is
+        # empty (flag was off or the try block bailed before the strip ran).
+        cls._assert_normalize_buffers_initialized(model, stripped_keys=stripped_keys)
 
         return model
 
@@ -418,8 +579,12 @@ class PI05MemPolicy(PreTrainedPolicy):
 
         Appends the single-frame observation from ``batch`` to internal deque
         buffers, then assembles a batch with ``n_obs_steps`` evenly-spaced
-        frames (interval = ``history_interval``).  Early in an episode, missing
-        history slots are zero-padded.
+        frames (interval = ``history_interval``). Early in an episode the
+        buffer is partially filled, so some slots are zero-padded; the
+        returned ``"obs_history_is_pad"`` (B, T) bool tensor flags those
+        slots ``True`` so the model can mask them out of attention. Once the
+        buffer is full (typically a handful of steps in), the mask is all
+        ``False`` and the encoder uses the real history.
 
         Expected batch keys:
             - ``"state"``: (B, D) current proprioceptive state.
@@ -427,11 +592,12 @@ class PI05MemPolicy(PreTrainedPolicy):
             - ``"prompt"``: list[str] language instructions (passed through unchanged).
             - Any other metadata keys are forwarded unchanged.
 
-        Returns a new dict with ``"state"`` expanded to (B, T, D) and image keys
-        expanded to (B, T, C, H, W), where T = ``n_obs_steps``.
+        Returns a new dict with ``"state"`` expanded to (B, T, D), image keys
+        expanded to (B, T, C, H, W), and a new ``"obs_history_is_pad"`` (B, T)
+        bool tensor (``True`` = padded). T = ``n_obs_steps``.
         """
         n_hist: int = self.config.n_obs_steps
-        interval = self.config.history_interval or 1
+        interval = self.config.history_interval
         buf_maxlen = self.config.obs_buffer_size
 
         # initialise buffers on first call after reset()
@@ -452,6 +618,8 @@ class PI05MemPolicy(PreTrainedPolicy):
         # sample n_hist frames at the configured interval
         buf_len = len(self._state_buffer)
         missing = buf_maxlen - buf_len  # how many slots are still empty
+        bsize = batch["state"].shape[0]
+        device = batch["state"].device
 
         # Pass through all non-image, non-state keys (e.g. "prompt" and other metadata).
         temporal_batch = {key: v for key, v in batch.items() if key not in img_keys and key != "state"}
@@ -477,6 +645,21 @@ class PI05MemPolicy(PreTrainedPolicy):
                     cam_frames.append(self._obs_buffers[key][idx])
             temporal_batch[key] = torch.stack(cam_frames, dim=1)  # (B, T, C, H, W)
 
+        # Same `idx < 0` decision as the loops above: a slot is padded iff the
+        # buffer didn't have an entry to fill it. The pattern is identical
+        # for state and every camera (they share the same buffer length), so
+        # we emit one (B, T) mask. Broadcast across batch — every sample sees
+        # the same padding pattern at any given step. Without this, the
+        # encoder's None-fallback masks ALL history at inference (including
+        # genuine mid-episode frames once the buffer is full); with it, only
+        # the actually-padded start-of-episode slots get masked.
+        pad_pattern = torch.tensor(
+            [i * interval - missing < 0 for i in range(n_hist)],
+            dtype=torch.bool,
+            device=device,
+        )
+        temporal_batch["obs_history_is_pad"] = pad_pattern.unsqueeze(0).expand(bsize, n_hist)
+
         return temporal_batch
 
     @torch.no_grad()
@@ -500,7 +683,12 @@ class PI05MemPolicy(PreTrainedPolicy):
             delay = torch.tensor(delay, dtype=torch.long, device=batch["state"].device)
             actions = self.sample_actions(batch, noise=noise, action_prefix=action_prefix, delay=delay)
             actions = rearrange(actions, "b c d -> c b d")
-            self._action_queue.extend(actions[delay:])
+            # Execute only the first n_action_steps of the predicted chunk, then
+            # re-query with fresh observations (receding horizon). The config guard
+            # (n_action_steps < chunk_size => max_delay == 0 => delay == 0) keeps this
+            # slice in range and exactly n_action_steps long; when n_action_steps ==
+            # chunk_size it clamps to actions[delay:] (unchanged behaviour).
+            self._action_queue.extend(actions[delay : delay + self.config.n_action_steps])
             assert len(self._action_queue) == self.config.n_action_steps, (
                 f"Action queue must have {self.config.n_action_steps} actions"
             )
@@ -522,9 +710,15 @@ class PI05MemPolicy(PreTrainedPolicy):
                 f"Delay must be None or between 0 and {self.config.max_delay}"
             )
 
-        batch = self.normalize_inputs(batch)
+        dataset_index = self._resolve_dataset_index(batch)
+        batch = self.normalize_inputs(batch, dataset_index)
 
-        videos, vid_masks = self.prepare_videos(batch)
+        # `_build_history_batch` (called from `select_action` upstream) emits
+        # this; it's None when the caller skipped that step (e.g. n_obs_steps
+        # is 1, or sample_actions is invoked directly without the buffer).
+        obs_history_is_pad = batch.get("obs_history_is_pad")
+
+        videos, vid_masks = self.prepare_videos(batch, obs_history_is_pad=obs_history_is_pad)
         lang_tokens, lang_masks = self.prepare_language(batch)
         state = self.prepare_state(batch)
 
@@ -539,7 +733,7 @@ class PI05MemPolicy(PreTrainedPolicy):
                 logging.warning(
                     "Temporal dimension T=1: no historical frames included. "
                     "This should only happen at most %d time(s) at the start of an episode.",
-                    self.config.history_interval or 1,
+                    self.config.history_interval,
                 )
 
         if delay is None:
@@ -550,7 +744,7 @@ class PI05MemPolicy(PreTrainedPolicy):
             actions_shape = (bsize, self.config.chunk_size, self.config.max_action_dim)
             action_prefix = torch.zeros(actions_shape, dtype=lang_tokens.dtype, device=lang_tokens.device)
         else:
-            normalized = self.normalize_targets({"actions": action_prefix})["actions"]
+            normalized = self.normalize_targets({"actions": action_prefix}, dataset_index)["actions"]
             action_prefix = F.pad(
                 normalized,
                 (0, 0, 0, self.config.chunk_size - normalized.shape[1]),
@@ -565,6 +759,7 @@ class PI05MemPolicy(PreTrainedPolicy):
             action_prefix,
             delay,
             noise=noise,
+            obs_history_is_pad=obs_history_is_pad,
         )
 
         action_feature = self.config.action_feature
@@ -572,17 +767,28 @@ class PI05MemPolicy(PreTrainedPolicy):
         original_action_dim = action_feature.shape[0]
         actions = actions[:, :, :original_action_dim]
 
-        actions = self.unnormalize_outputs({"actions": actions})["actions"]
+        actions = self.unnormalize_outputs({"actions": actions}, dataset_index)["actions"]
 
         return actions
 
     def forward(
-        self, batch: dict[str, Tensor], noise: Tensor | None = None, time: Tensor | None = None
-    ) -> dict[str, Tensor]:
-        """Do a full training forward pass to compute the loss."""
-        batch = self.normalize_inputs(batch)
-        batch["discrete_actions"] = self.normalize_discrete_actions(dict(batch))["actions"]
-        batch = self.normalize_targets(batch)
+        self,
+        batch: dict[str, Tensor],
+        noise: Tensor | None = None,
+        time: Tensor | None = None,
+        return_per_sample: bool = False,
+    ) -> dict[str, Tensor | PerSampleLoss]:
+        """Do a full training forward pass to compute the loss.
+
+        When ``return_per_sample`` is True, also returns per-sample
+        ``MSE_per_sample``/``CE_per_sample`` (:class:`PerSampleLoss`) for the
+        validation per-(dataset, control_mode) breakdown; the scalar losses are
+        unchanged.
+        """
+        dataset_index = self._resolve_dataset_index(batch)
+        batch = self.normalize_inputs(batch, dataset_index)
+        batch["discrete_actions"] = self.normalize_discrete_actions(dict(batch), dataset_index)["actions"]
+        batch = self.normalize_targets(batch, dataset_index)
 
         obs_history_is_pad = batch.get("obs_history_is_pad")
         if obs_history_is_pad is None:
@@ -610,12 +816,15 @@ class PI05MemPolicy(PreTrainedPolicy):
             discrete_actions,
             discrete_action_masks,
             obs_history_is_pad=obs_history_is_pad,
+            real_action_dim=batch.get("real_action_dim"),
+            return_per_sample=return_per_sample,
         )
 
-        mse_loss = losses["MSE"]
-        ce_loss = losses["CE"]
-
-        return {"MSE": mse_loss, "CE": ce_loss}
+        out: dict[str, Tensor | PerSampleLoss] = {"MSE": losses["MSE"], "CE": losses["CE"]}
+        if return_per_sample:
+            out["MSE_per_sample"] = losses["MSE_per_sample"]
+            out["CE_per_sample"] = losses["CE_per_sample"]
+        return out
 
     def prepare_state(self, batch: dict[str, Tensor]) -> Tensor:
         """Prepares the temporal state tensor, padding or truncating to max_state_dim.
@@ -798,13 +1007,44 @@ class PI05MemFlowMatching(nn.Module):
         # Freezing and dtype-casting of these modules are already handled by
         # ``PaliGemmaWithExpertModel``. The encoder introduces no new learnable
         # parameters, so a regular pi05 checkpoint's state_dict loads directly.
-        self.video_encoder = SpaceTimeSiglipVideoEncoder(
-            vision_tower=self.paligemma_with_expert.paligemma.vision_tower,
-            multi_modal_projector=self.paligemma_with_expert.paligemma.multi_modal_projector,
-            num_frames=config.n_obs_steps,
-            spacetime_layer_stride=config.spacetime_layer_stride,
-            gradient_checkpointing=config.gradient_checkpointing,
-        )
+        if config.use_motion:
+            # RLDX-1 STSS motion variant: plain SigLIP + STSS motion module, NO
+            # space-time attention layers. Lives in rldx_video_encoder.py; the
+            # base space-time encoder is left untouched.
+            self.video_encoder = RLDXVideoEncoder(
+                vision_tower=self.paligemma_with_expert.paligemma.vision_tower,
+                multi_modal_projector=self.paligemma_with_expert.paligemma.multi_modal_projector,
+                max_num_frames=config.n_obs_steps,
+                gradient_checkpointing=config.gradient_checkpointing,
+                motion_insert_layer=config.motion_insert_layer,
+                motion_hidden_dim=config.motion_hidden_dim,
+                motion_window=config.motion_window,
+                motion_corr_func=config.motion_corr_func,
+                motion_n_encoders=config.motion_n_encoders,
+                motion_norm=config.motion_norm,
+                motion_int_mode=config.motion_int_mode,
+                motion_zero_init=config.motion_zero_init,
+            )
+        else:
+            self.video_encoder = SpaceTimeSiglipVideoEncoder(
+                vision_tower=self.paligemma_with_expert.paligemma.vision_tower,
+                multi_modal_projector=self.paligemma_with_expert.paligemma.multi_modal_projector,
+                max_num_frames=config.n_obs_steps,
+                spacetime_layer_stride=config.spacetime_layer_stride,
+                gradient_checkpointing=config.gradient_checkpointing,
+            )
+
+        # Side length of the (square) video patch grid, used by interleaved
+        # MRoPE to give per-frame patches 2-D (height, width) positions. Both
+        # encoders expose ``num_video_tokens`` (a perfect square, e.g. 256 for
+        # a 224/14 grid).
+        num_vid_tokens = self.video_encoder.num_video_tokens
+        self._video_grid = int(round(num_vid_tokens**0.5))
+        if self._video_grid * self._video_grid != num_vid_tokens:
+            raise ValueError(
+                f"Interleaved MRoPE requires a square video patch grid; got "
+                f"{num_vid_tokens} video tokens (not a perfect square)."
+            )
 
         # Per-timestep state projection: each of the T state vectors becomes one token
         self.state_proj = nn.Linear(self.config.max_state_dim, vlm_hidden_size)
@@ -824,7 +1064,7 @@ class PI05MemFlowMatching(nn.Module):
         time = time_beta * 0.999 + 0.001
         return time
 
-    def embed_video(self, video: Tensor) -> Tensor:
+    def embed_video(self, video: Tensor, obs_history_is_pad: Tensor | None = None) -> Tensor:
         """Encode a video through the space-time SigLIP video encoder.
 
         The encoder applies standard SigLIP spatial attention on every layer
@@ -834,11 +1074,18 @@ class PI05MemFlowMatching(nn.Module):
 
         Args:
             video: (B, T, C, H, W) pixel values in [0, 1].
+            obs_history_is_pad: Optional ``(B, T)`` bool mask — ``True`` for
+                padded history frames. Threaded into the SpaceTime SigLIP
+                encoder so temporal attention blocks padded frames (pixel-
+                zeroing alone is insufficient — the patch embedding bias and
+                temporal PE for ``t < T-1`` are non-zero, so zero pixels
+                still produce non-zero hidden states the current frame would
+                otherwise attend to).
 
         Returns:
             (B, num_video_tokens, vlm_hidden_size) current-frame tokens.
         """
-        return self.video_encoder(video)
+        return self.video_encoder(video, obs_history_is_pad=obs_history_is_pad)
 
     def embed_prefix(
         self,
@@ -850,7 +1097,7 @@ class PI05MemFlowMatching(nn.Module):
         discrete_actions: Tensor | None = None,
         discrete_action_masks: Tensor | None = None,
         obs_history_is_pad: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor, Tensor]:
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Embed videos with the space-time SigLIP video encoder, language
         tokens with the embedding layer, and temporal state via per-timestep
         learned projection.
@@ -868,15 +1115,18 @@ class PI05MemFlowMatching(nn.Module):
                 Used to mask state tokens during training; None during inference.
 
         Returns:
-            (embs, pad_masks, att_masks) tuple.
+            ``(embs, pad_masks, att_masks, position_ids)`` tuple. ``position_ids``
+            is ``[B, L]`` for ``rope_type="rope"`` and ``[3, B, L]`` (interleaved
+            MRoPE; only video tokens get 2-D spatial positions) otherwise.
         """
         embs = []
         pad_masks = []
         att_masks = []
+        seg_is_video: list[bool] = []  # parallel to pad_masks; for MRoPE position ids
         bsize = lang_tokens.shape[0]
 
         for vid, vid_mask in zip(videos, vid_masks, strict=False):
-            vid_emb = self.embed_video(vid)  # (B, num_video_tokens, vlm_hidden)
+            vid_emb = self.embed_video(vid, obs_history_is_pad=obs_history_is_pad)
             vid_emb = vid_emb.to(dtype=_preferred_dtype())
 
             num_vid_embs = vid_emb.shape[1]
@@ -884,6 +1134,7 @@ class PI05MemFlowMatching(nn.Module):
 
             embs.append(vid_emb)
             pad_masks.append(vid_mask_expanded)
+            seg_is_video.append(True)
 
             att_masks += [0] * num_vid_embs
 
@@ -893,35 +1144,66 @@ class PI05MemFlowMatching(nn.Module):
 
         embs.append(lang_emb)
         pad_masks.append(lang_masks)
+        seg_is_video.append(False)
 
         num_lang_embs = lang_emb.shape[1]
         att_masks += [0] * num_lang_embs
 
+        # Build the state pad mask first so masked (dropped / historical) steps
+        # can be zeroed *after* normalization but *before* projection.
+        # state: (B, T, max_state_dim); num_state_tokens == T.
+        num_state_tokens = state.shape[1]  # T
+        if obs_history_is_pad is not None:
+            state_mask = ~obs_history_is_pad  # (B, T) — `~` allocates a fresh tensor
+        else:
+            # Absent → assume all history is padded; only current step is real.
+            state_mask = torch.zeros(bsize, num_state_tokens, dtype=torch.bool, device=state.device)
+        # Current step (t = T-1) is ALWAYS real even when the dataset's
+        # history_state_drop_prob augmentation marks obs_history_is_pad all-True.
+        # Without this override the policy would condition on no state at all,
+        # since attention to the current state token would be masked out —
+        # defeating the purpose of preserving the current frame. Both branches
+        # above produce fresh tensors (`~` allocates; `torch.zeros` allocates),
+        # so the `[:, -1] = True` write below does not reach the caller's
+        # `obs_history_is_pad`.
+        state_mask[:, -1] = True
+
+        # Defense-in-depth: zero the (already-normalized) state at masked steps so
+        # no historical proprioception leaks even if the attention mask later
+        # regresses. The current step is preserved by `state_mask[:, -1] = True`.
+        # This runs AFTER normalize_inputs and BEFORE state_proj, so a masked slot
+        # becomes a clean post-norm zero — never the ill `-mean/std` that zeroing a
+        # *raw* state before normalization would produce.
+        state = state.masked_fill(rearrange(~state_mask, "b t -> b t 1"), 0.0)
+
         # Project each timestep's state into a separate VLM token
         # state: (B, T, max_state_dim) -> state_emb: (B, T, vlm_hidden_size)
         state_emb = self.state_proj(state.to(dtype=_preferred_dtype()))
-        num_state_tokens = state_emb.shape[1]  # T
-        if obs_history_is_pad is not None:
-            state_mask = ~obs_history_is_pad  # True = real, False = padded
-        else:
-            state_mask = torch.ones(bsize, num_state_tokens, dtype=torch.bool, device=state.device)
 
         embs.append(state_emb)
         pad_masks.append(state_mask)
+        seg_is_video.append(False)
         att_masks += [0] * num_state_tokens  # full attention with video and language
 
         if discrete_actions is not None:
             discrete_action_emb = self.paligemma_with_expert.embed_discrete_actions(discrete_actions)
             embs.append(discrete_action_emb.to(dtype=_preferred_dtype()))
             pad_masks.append(discrete_action_masks)
+            seg_is_video.append(False)
             att_masks += [1] * discrete_action_emb.shape[1]
 
         embs = torch.cat(embs, dim=1)
-        pad_masks = torch.cat(pad_masks, dim=1)
-        att_masks = torch.tensor(att_masks, dtype=torch.bool, device=pad_masks.device)
+        pad_masks_cat = torch.cat(pad_masks, dim=1)
+        att_masks = torch.tensor(att_masks, dtype=torch.bool, device=pad_masks_cat.device)
         att_masks = att_masks[None, :].expand(bsize, len(att_masks))
 
-        return embs, pad_masks, att_masks
+        if self.config.rope_type == "mrope_interleaved":
+            position_ids = build_mrope_prefix_positions(pad_masks, seg_is_video, self._video_grid)
+        else:
+            # 1-D RoPE: a single scalar position per real token (historical path).
+            position_ids = torch.cumsum(pad_masks_cat, dim=1) - 1
+
+        return embs, pad_masks_cat, att_masks, position_ids
 
     def embed_suffix(self, noisy_actions: Tensor, timestep: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Embed noisy_actions, timestep to prepare for Expert Gemma processing."""
@@ -978,9 +1260,11 @@ class PI05MemFlowMatching(nn.Module):
         discrete_actions: Tensor | None = None,
         discrete_action_masks: Tensor | None = None,
         obs_history_is_pad: Tensor | None = None,
-    ) -> dict[str, Tensor]:
+        real_action_dim: Tensor | None = None,
+        return_per_sample: bool = False,
+    ) -> dict[str, Tensor | PerSampleLoss]:
         """Do a full training forward pass and compute the loss."""
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+        prefix_embs, prefix_pad_masks, prefix_att_masks, vlm_position_ids = self.embed_prefix(
             videos,
             vid_masks,
             lang_tokens,
@@ -992,7 +1276,6 @@ class PI05MemFlowMatching(nn.Module):
         )
 
         vlm_2d_attention_mask = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
-        vlm_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 
         num_cross_att_tokens = prefix_embs.shape[1] - self.config.discrete_action_max_length
 
@@ -1032,16 +1315,21 @@ class PI05MemFlowMatching(nn.Module):
             n_cross_att_tokens=num_cross_att_tokens,
             cross_att_pad_masks=prefix_pad_masks[:, :num_cross_att_tokens],
         )
-        prefix_offsets = torch.sum(prefix_pad_masks[:, : -self.config.discrete_action_max_length], dim=-1)[
-            :, None
-        ]
-        action_expert_position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
+        if self.config.rope_type == "mrope_interleaved":
+            action_expert_position_ids = mrope_suffix_position_ids(
+                vlm_position_ids, prefix_pad_masks, suffix_pad_masks, num_cross_att_tokens
+            )
+        else:
+            prefix_offsets = torch.sum(prefix_pad_masks[:, :num_cross_att_tokens], dim=-1)[:, None]
+            action_expert_position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
 
         assert past_key_values is not None
         kv_cache: dict = past_key_values
-        for layer_idx in kv_cache:
-            kv_cache[layer_idx]["key_states"] = kv_cache[layer_idx]["key_states"].detach()
-            kv_cache[layer_idx]["value_states"] = kv_cache[layer_idx]["value_states"].detach()
+        if self.config.knowledge_insulation:
+            # stop gradient to avoid backpropagating from action expert to VLM
+            for layer_idx in kv_cache:
+                kv_cache[layer_idx]["key_states"] = kv_cache[layer_idx]["key_states"].detach()
+                kv_cache[layer_idx]["value_states"] = kv_cache[layer_idx]["value_states"].detach()
 
         (_, suffix_out), _ = self.paligemma_with_expert.forward(
             attention_mask=action_expert_2d_attention_mask,
@@ -1054,25 +1342,24 @@ class PI05MemFlowMatching(nn.Module):
         )
 
         assert suffix_out is not None
-        suffix_out = suffix_out[:, -self.config.n_action_steps :]
+        # Supervise the whole chunk the model was trained to predict. n_action_steps
+        # is the inference-time execution horizon only and must not truncate the
+        # training target (chunk_size is the prediction horizon).
+        suffix_out = suffix_out[:, -self.config.chunk_size :]
         v_t = self.action_out_proj(suffix_out)
         v_t = v_t.to(dtype=torch.float32)
 
-        mse_loss = F.mse_loss(u_t, v_t, reduction="none")
-
-        postfix_mask = rearrange(torch.logical_not(prefix_mask), "b c -> b c 1")
-
-        if actions_is_pad is not None:
-            in_episode_bound = ~actions_is_pad
-            in_episode_bound = rearrange(in_episode_bound, "b c -> b c 1")
-            postfix_mask = torch.logical_and(postfix_mask, in_episode_bound)
-
-        mse_loss = mse_loss * postfix_mask
-
-        mse_loss = mse_loss[:, :, : self.config.max_action_dim]
-
-        postfix_mask_expanded = repeat(postfix_mask, "b c 1 -> b c d", d=mse_loss.shape[-1])
-        mse_loss = mse_loss.sum() / (postfix_mask_expanded.sum() + 1e-8)
+        # Shared masked-MSE reduction; see pi05 for the rationale.
+        mse_result = flow_matching_masked_mse(
+            u_t=u_t,
+            v_t=v_t,
+            max_action_dim=self.config.max_action_dim,
+            prefix_mask=prefix_mask,
+            actions_is_pad=actions_is_pad,
+            real_action_dim=real_action_dim,
+            return_per_sample=return_per_sample,
+        )
+        mse_loss, mse_per_sample = mse_result if return_per_sample else (mse_result, None)
 
         assert discrete_actions is not None
         assert discrete_action_masks is not None
@@ -1093,9 +1380,17 @@ class PI05MemFlowMatching(nn.Module):
         discrete_action_is_pad = ~discrete_action_masks
         discrete_action_ce_loss = discrete_action_ce_loss * ~discrete_action_is_pad
 
+        ce_per_sample_loss = (
+            ce_per_sample(discrete_action_ce_loss, ~discrete_action_is_pad) if return_per_sample else None
+        )
+
         discrete_action_ce_loss = discrete_action_ce_loss.mean()
 
-        return {"MSE": mse_loss, "CE": discrete_action_ce_loss}
+        out: dict[str, Tensor | PerSampleLoss] = {"MSE": mse_loss, "CE": discrete_action_ce_loss}
+        if return_per_sample:
+            out["MSE_per_sample"] = mse_per_sample
+            out["CE_per_sample"] = ce_per_sample_loss
+        return out
 
     def sample_actions(
         self,
@@ -1107,8 +1402,19 @@ class PI05MemFlowMatching(nn.Module):
         action_prefix: Tensor,
         delay: Tensor,
         noise: Tensor | None = None,
+        obs_history_is_pad: Tensor | None = None,
     ) -> Tensor:
-        """Do a full inference forward and compute the action."""
+        """Do a full inference forward and compute the action.
+
+        Args:
+            obs_history_is_pad: Optional ``(B, T)`` bool mask flagging padded
+                history slots (``True`` = padded). Emitted by
+                ``PI05MemPolicy._build_history_batch`` so the encoder can use
+                real mid-episode history while still masking out the
+                start-of-episode zero-fill. ``None`` falls back to "all
+                history padded except current" via ``embed_prefix`` and the
+                encoder's None-fallback.
+        """
         bsize = lang_tokens.shape[0]
         device = lang_tokens.device
 
@@ -1116,11 +1422,15 @@ class PI05MemFlowMatching(nn.Module):
             actions_shape = (bsize, self.config.chunk_size, self.config.max_action_dim)
             noise = self.sample_noise(actions_shape, device)
 
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
-            videos, vid_masks, lang_tokens, lang_masks, state
+        prefix_embs, prefix_pad_masks, prefix_att_masks, prefix_position_ids = self.embed_prefix(
+            videos,
+            vid_masks,
+            lang_tokens,
+            lang_masks,
+            state,
+            obs_history_is_pad=obs_history_is_pad,
         )
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
-        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 
         num_cross_att_tokens = prefix_embs.shape[1]
 
@@ -1146,6 +1456,7 @@ class PI05MemFlowMatching(nn.Module):
             masked_time = torch.where(prefix_mask, 0, time)
             v_t = self.denoise_step(
                 prefix_pad_masks,
+                prefix_position_ids,
                 past_key_values,
                 x_t,
                 masked_time,
@@ -1160,6 +1471,7 @@ class PI05MemFlowMatching(nn.Module):
     def denoise_step(
         self,
         prefix_pad_masks: Tensor,
+        prefix_position_ids: Tensor,
         past_key_values: list[dict[str, Tensor]],
         x_t: Tensor,
         time: Tensor,
@@ -1174,8 +1486,13 @@ class PI05MemFlowMatching(nn.Module):
             n_cross_att_tokens=num_cross_att_tokens,
             cross_att_pad_masks=prefix_pad_masks[:, :num_cross_att_tokens],
         )
-        prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]
-        action_expert_position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
+        if self.config.rope_type == "mrope_interleaved":
+            action_expert_position_ids = mrope_suffix_position_ids(
+                prefix_position_ids, prefix_pad_masks, suffix_pad_masks, num_cross_att_tokens
+            )
+        else:
+            prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]
+            action_expert_position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
 
         outputs_embeds, _ = self.paligemma_with_expert.forward(
             attention_mask=action_expert_2d_attention_mask,
@@ -1188,7 +1505,10 @@ class PI05MemFlowMatching(nn.Module):
         )
         suffix_out = outputs_embeds[1]
         assert suffix_out is not None
-        suffix_out = suffix_out[:, -self.config.n_action_steps :]
+        # Denoise the full chunk_size chunk so v_t matches x_t in the Euler step.
+        # n_action_steps (execution horizon) is applied later in select_action, not
+        # at decode time.
+        suffix_out = suffix_out[:, -self.config.chunk_size :]
         v_t = self.action_out_proj(suffix_out)
         v_t = v_t.to(dtype=torch.float32)
         return v_t

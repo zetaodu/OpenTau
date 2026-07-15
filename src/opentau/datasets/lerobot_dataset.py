@@ -90,6 +90,8 @@ import math
 import shutil
 import traceback
 from abc import abstractmethod
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
@@ -110,7 +112,13 @@ from opentau.configs.train import TrainPipelineConfig
 from opentau.constants import HF_OPENTAU_HOME
 from opentau.datasets.compute_stats import aggregate_stats, compute_episode_stats
 from opentau.datasets.image_writer import AsyncImageWriter, write_image
-from opentau.datasets.standard_data_format_mapping import DATA_FEATURES_NAME_MAPPING
+from opentau.datasets.speed_percentiles import (
+    SPARSE_TASK_BUCKET,
+    bucket_episode_length,
+    episode_to_task_index_from_hf_dataset,
+    load_or_compute_speed_percentiles,
+)
+from opentau.datasets.standard_data_format_mapping import DATA_FEATURES_NAME_MAPPING, feature_mapping_key
 from opentau.datasets.utils import (
     DEFAULT_FEATURES,
     DEFAULT_IMAGE_PATH,
@@ -133,10 +141,12 @@ from opentau.datasets.utils import (
     is_valid_version,
     load_advantages,
     load_episodes,
+    load_episodes_and_stats_v30,
     load_episodes_stats,
     load_info,
     load_stats,
     load_tasks,
+    load_tasks_v30,
     validate_episode_buffer,
     validate_frame,
     write_episode,
@@ -158,6 +168,17 @@ from opentau.policies.value.reward import (
 from opentau.utils.accelerate_utils import get_proc_accelerator
 from opentau.utils.utils import on_accelerate_main_proc
 
+# Default number of random-index retries for ``retry_random_on_failure`` when a
+# dataset item fails to load. Until now ``_total_rand_attempts`` was read with a
+# ``getattr(..., 0)`` fallback and never set anywhere, so the retry feature was
+# inert (exactly one attempt) and a single unrecoverable item killed the whole
+# run. Transient per-item failures are real on large mixtures — most commonly a
+# consolidated video encoded with marginally fewer frames than its metadata
+# implies, whose trailing-frame decode raises — so a handful of retries lets the
+# loader skip that item and resample instead of aborting training. Subclasses may
+# still override ``self._total_rand_attempts`` to tune or disable it.
+DEFAULT_RAND_RETRY_ATTEMPTS = 8
+
 
 def retry_random_on_failure(f):
     """Decorator to retry dataset item retrieval with random indices on failure.
@@ -175,7 +196,7 @@ def retry_random_on_failure(f):
     @functools.wraps(f)
     def wrapped(self, idx):
         g = getattr(self, "_rr_rng", None)
-        total_attempts = getattr(self, "_total_rand_attempts", 0)
+        total_attempts = getattr(self, "_total_rand_attempts", DEFAULT_RAND_RETRY_ATTEMPTS)
         if g is None:
             g = torch.Generator()
             g.manual_seed(torch.initial_seed())  # different seed per DataLoader worker
@@ -211,10 +232,40 @@ def retry_random_on_failure(f):
 
 CODEBASE_VERSION = "v2.1"
 
+# Thread-pool width for the per-file `hf_hub_download` fan-out in `download_files`.
+# The work is network-I/O-bound (the GIL is released during each request), so a
+# width well above the core count is fine; 16 keeps enough round-trips in flight
+# without hammering the Hub.
+_DOWNLOAD_MAX_WORKERS = 16
+
 # Set of repo_ids for which we've already emitted the "missing control_mode" warning.
 # Keyed at module level so duplicates are suppressed across multiple LeRobotDataset
 # instances within a single process (e.g., train + val constructed for the same repo).
 _CONTROL_MODE_WARNED: set[str] = set()
+
+# Datasets already warned about a within-episode-varying `success` role column
+# (one warning per repo_id per process; train/val splits instantiate twice).
+_SUCCESS_ROLE_WARNED: set[str] = set()
+
+# ``skip_timestamp_check`` is a mixture-wide decision (with optional per-dataset
+# override) that produces an identical warning for every dataset in the mixture.
+# For a 392-dataset pretraining run on 8 ranks, the naive per-dataset emission
+# floods the run log with ~3K identical lines. This flag makes the warning fire
+# once per process; combined with the rank-0 gate at the call site, that's once
+# per run rather than 8 × num_datasets.
+_SKIP_TIMESTAMP_WARNED: bool = False
+
+
+def suppress_control_mode_warning(repo_id: str) -> None:
+    """Mark ``repo_id`` as already-warned so the missing-``control_mode`` warning
+    does not fire for it during subsequent ``LeRobotDataset.__init__`` calls.
+
+    Intended for callers that supply an explicit ``control_mode`` override and
+    therefore already know the on-disk metadata is missing the field. Must be
+    invoked *before* the ``LeRobotDataset`` is constructed for ``repo_id``;
+    once ``__init__`` has emitted the warning, further calls are a no-op.
+    """
+    _CONTROL_MODE_WARNED.add(repo_id)
 
 
 class DatasetMetadata:
@@ -268,9 +319,28 @@ class DatasetMetadata:
         """Shapes for the different features."""
         return {key: tuple(ft["shape"]) for key, ft in self.features.items()}
 
+    @property
+    def fps(self) -> int | None:
+        """Native frame rate of the dataset.
+
+        Returns ``None`` for datasets without a temporal axis (e.g. VQA
+        image-text datasets). Subclasses with real frame-rate metadata
+        (``LeRobotDatasetMetadata``) override this to return the int from
+        ``info["fps"]``. Downstream callers that emit fps as a sample key
+        treat ``None`` as the pad signal so heterogeneous mixtures
+        (VLA + VQA) stay batchable.
+        """
+        return None
+
 
 class VQADatasetMetadata(DatasetMetadata):
-    """Metadata class for vqa datasets (vision-language datasets)."""
+    """Metadata class for vqa datasets (vision-language datasets).
+
+    Inherits ``fps -> None`` from :class:`DatasetMetadata` since VQA
+    samples have no temporal axis. :meth:`BaseDataset._emit_optional_keys`
+    sees this and emits ``fps_is_pad=True`` for VQA samples in a mixture,
+    keeping every batch row schema-aligned with the LeRobot samples.
+    """
 
     pass
 
@@ -333,7 +403,9 @@ class LeRobotDatasetMetadata(DatasetMetadata):
             self.load_metadata()
         except (FileNotFoundError, NotADirectoryError):
             if is_valid_version(self.revision):
-                self.revision = get_safe_version(self.repo_id, self.revision)
+                self.revision = get_safe_version(
+                    self.repo_id, self.revision, allow_branch_fallback=not revision
+                )
 
             # In distributed training, only rank 0 downloads to avoid race conditions
             # where other ranks read metadata before the download has finished.
@@ -357,15 +429,27 @@ class LeRobotDatasetMetadata(DatasetMetadata):
         assert self.repo_id is not None
         self.info = load_info(self.root)
         check_version_compatibility(self.repo_id, self._version, CODEBASE_VERSION)
-        self.tasks, self.task_to_task_index = load_tasks(self.root)
-        self.episodes = load_episodes(self.root)
-        if self._version < packaging.version.parse("v2.1"):
+        if self._is_v30:
+            # v3.0: parquet-based metadata (meta/tasks.parquet,
+            # meta/episodes/**/*.parquet) with aggregated stats kept in
+            # meta/stats.json. Per-episode stats are reconstructed from the
+            # episodes parquet's flattened stats/* columns. The episodes dict
+            # carries the extra file-mapping columns the v3.0 path accessors and
+            # video offset read; everything else downstream is unchanged.
+            self.tasks, self.task_to_task_index = load_tasks_v30(self.root)
+            # Parse the episode-metadata shards once for both episodes + stats.
+            self.episodes, self.episodes_stats = load_episodes_and_stats_v30(self.root)
             self.stats = load_stats(self.root)
-            assert self.stats is not None
-            self.episodes_stats = backward_compatible_episodes_stats(self.stats, self.episodes)
         else:
-            self.episodes_stats = load_episodes_stats(self.root)
-            self.stats = aggregate_stats(list(self.episodes_stats.values()))
+            self.tasks, self.task_to_task_index = load_tasks(self.root)
+            self.episodes = load_episodes(self.root)
+            if self._version < packaging.version.parse("v2.1"):
+                self.stats = load_stats(self.root)
+                assert self.stats is not None
+                self.episodes_stats = backward_compatible_episodes_stats(self.stats, self.episodes)
+            else:
+                self.episodes_stats = load_episodes_stats(self.root)
+                self.stats = aggregate_stats(list(self.episodes_stats.values()))
 
         self.advantages = load_advantages(self.root)
 
@@ -389,6 +473,16 @@ class LeRobotDatasetMetadata(DatasetMetadata):
         """Codebase version used to create this dataset."""
         return packaging.version.parse(self.info["codebase_version"])
 
+    @property
+    def _is_v30(self) -> bool:
+        """True when this dataset uses the v3.0 (file-consolidation) format.
+
+        In v3.0 many episodes are packed into one parquet / mp4, and the
+        per-episode file + row/timestamp mapping lives in the
+        ``meta/episodes/**/*.parquet`` rows (loaded into ``self.episodes``).
+        """
+        return self._version >= packaging.version.parse("v3.0")
+
     def get_data_file_path(self, ep_index: int) -> Path:
         """Get the file path for a specific episode's parquet data file.
 
@@ -398,6 +492,12 @@ class LeRobotDatasetMetadata(DatasetMetadata):
         Returns:
             Path to the parquet file for the episode.
         """
+        if self._is_v30:
+            ep = self.episodes[ep_index]
+            fpath = self.data_path.format(
+                chunk_index=int(ep["data/chunk_index"]), file_index=int(ep["data/file_index"])
+            )
+            return Path(fpath)
         ep_chunk = self.get_episode_chunk(ep_index)
         fpath = self.data_path.format(
             episode_chunk=ep_chunk,
@@ -416,8 +516,16 @@ class LeRobotDatasetMetadata(DatasetMetadata):
         Returns:
             Path to the video file for the episode.
         """
-        ep_chunk = self.get_episode_chunk(ep_index)
         assert self.video_path is not None
+        if self._is_v30:
+            ep = self.episodes[ep_index]
+            fpath = self.video_path.format(
+                video_key=vid_key,
+                chunk_index=int(ep[f"videos/{vid_key}/chunk_index"]),
+                file_index=int(ep[f"videos/{vid_key}/file_index"]),
+            )
+            return Path(fpath)
+        ep_chunk = self.get_episode_chunk(ep_index)
         fpath = self.video_path.format(
             episode_chunk=ep_chunk,
             chunk_index=ep_chunk,
@@ -540,6 +648,11 @@ class LeRobotDatasetMetadata(DatasetMetadata):
             "tasks": episode_tasks,
             "length": episode_length,
         }
+        # NOTE: these in-place writes are the dataset-*creation* path. On the
+        # read/training path `self.episodes` / `self.episodes_stats` may be the
+        # shared objects handed out by the v3.0 meta cache
+        # (`utils._V30_META_CACHE`), which assumes they are not mutated after
+        # load -- so this must only run on freshly created/owned metadata.
         self.episodes[episode_index] = episode_dict
         write_episode(episode_dict, self.root)
 
@@ -656,6 +769,36 @@ class BaseDataset(torch.utils.data.Dataset):
             ...         return "my-dataset"
     """
 
+    # Per-instance feature-name mapping. When set (LeRobotDataset receives it
+    # from the mixture entry's `data_features_name_mapping`), it wins over the
+    # process-global DATA_FEATURES_NAME_MAPPING registry — two mixture entries
+    # sharing a repo_id and control_mode would otherwise clobber each other's
+    # registry entry (last-wins) and silently read the same columns.
+    _data_features_name_mapping: dict[str, str] | None = None
+
+    def _get_name_map(self, strict: bool = True) -> dict[str, str]:
+        """Resolve this dataset's feature-name mapping.
+
+        The per-instance mapping (set from the config entry) takes precedence;
+        the global ``DATA_FEATURES_NAME_MAPPING`` registry is the fallback for
+        built-in defaults and direct constructions.
+
+        Args:
+            strict: When True, a dataset with neither a per-instance mapping
+                nor a registry entry raises ``KeyError`` (standardization
+                cannot proceed without a mapping). When False, returns an
+                empty dict instead — for optional-role lookups.
+
+        Returns:
+            Mapping from standard feature names to dataset-specific names.
+        """
+        if self._data_features_name_mapping is not None:
+            return self._data_features_name_mapping
+        key = self._get_feature_mapping_key()
+        if strict:
+            return DATA_FEATURES_NAME_MAPPING[key]
+        return DATA_FEATURES_NAME_MAPPING.get(key, {})
+
     def __init__(self, cfg: TrainPipelineConfig):
         super().__init__()
         # Standard Data Format parameters
@@ -674,26 +817,46 @@ class BaseDataset(torch.utils.data.Dataset):
         self.response_drop_prob = dm.response_drop_prob if dm else 0.0
         self.metadata_drop_all_prob = dm.metadata_drop_all_prob if dm else 0.0
         self.metadata_drop_each_prob = dm.metadata_drop_each_prob if dm else 0.0
+        # `_emit_optional_keys` emits the *effective* per-sample fps when this
+        # is True: the mixture's `action_freq` if set (every dataset has been
+        # resampled to that rate via `resolve_delta_timestamps`), else the
+        # dataset's native `meta.fps`. Independent of the dropout rolls above.
+        # Default-False fallback matches `DatasetMixtureConfig.emit_fps` so
+        # the "no mixture config" path (VQA-only / unit tests) behaves the
+        # same as the explicit-mixture default.
+        self.emit_fps = dm.emit_fps if dm else False
+        self._action_freq = dm.action_freq if dm else None
         # Whether the above drop rolls actually fire. `make_dataset` flips this
         # off on the validation subset (unless `val_enable_optional_key_dropout`
         # is set). Subgoal *frame* selection (end-of-segment vs. uniform window)
         # stays random either way — this flag only gates masking/zero-fill.
         self.enable_optional_key_dropout = True
+        # Whether per-task prompt substitution (`LeRobotDataset`'s
+        # `prompt_substitutions`) fires. `make_dataset` flips this off on the
+        # validation subset (unless `val_enable_prompt_substitution` is set).
+        # Defined here rather than on `LeRobotDataset` because
+        # `shallow_copy_with_dropout` manages it for every subclass; VQA
+        # datasets simply never read it.
+        self.enable_prompt_substitution = True
 
-    def shallow_copy_with_dropout(self, *, enable_dropout: bool) -> "BaseDataset":
-        """Return a shallow copy that only diverges in ``enable_optional_key_dropout``.
+    def shallow_copy_with_dropout(
+        self, *, enable_dropout: bool, enable_prompt_substitution: bool = False
+    ) -> "BaseDataset":
+        """Return a shallow copy that only diverges in the augmentation toggles.
 
         Used by :func:`opentau.datasets.factory.make_dataset` to give the
-        validation subset its own dataset instance so dropout can be toggled
-        independently of the training subset. The copy shares ``meta``,
-        ``hf_dataset``, ``episode_data_index``, cached segment tables, and
-        every other instance attribute by reference — only
-        ``enable_optional_key_dropout`` diverges. If a future refactor adds an
-        instance attribute that needs to diverge between train and val, it
+        validation subset its own dataset instance so optional-key dropout and
+        prompt substitution can be toggled independently of the training
+        subset. The copy shares ``meta``, ``hf_dataset``,
+        ``episode_data_index``, cached segment tables, and every other
+        instance attribute by reference — only ``enable_optional_key_dropout``
+        and ``enable_prompt_substitution`` diverge. If a future refactor adds
+        an instance attribute that needs to diverge between train and val, it
         must be set here too.
         """
         clone = copy.copy(self)
         clone.enable_optional_key_dropout = enable_dropout
+        clone.enable_prompt_substitution = enable_prompt_substitution
         return clone
 
     @abstractmethod
@@ -757,7 +920,7 @@ class BaseDataset(torch.utils.data.Dataset):
         Returns:
             List of boolean values indicating which camera slots are padded.
         """
-        name_map = DATA_FEATURES_NAME_MAPPING[self._get_feature_mapping_key()]
+        name_map = self._get_name_map()
         image_is_pad = []
         for cam_idx in range(n_cams):
             std_key = f"camera{cam_idx}"
@@ -803,15 +966,39 @@ class BaseDataset(torch.utils.data.Dataset):
         Returns:
             Dictionary with standardized feature names and formats.
         """
-        name_map = DATA_FEATURES_NAME_MAPPING[self._get_feature_mapping_key()]
+        name_map = self._get_name_map()
 
         standard_item = {}
         img_is_pad = self._standardize_images(item, standard_item, self.num_cams)
 
         for new_key, key in name_map.items():
-            if "camera" in new_key:
+            # Cameras were standardized above. `mistake`/`success` are
+            # optional-metadata roles: they may name a per-episode-only column
+            # (absent from `item`), and copying them here would leak a raw,
+            # per-dataset key into the sample schema — default collation
+            # across a mixture requires every dataset to emit the same keys.
+            # They are resolved in `__getitem__` (`_attach_mistake_raw`) and
+            # emitted uniformly by `_emit_optional_keys` instead.
+            if "camera" in new_key or new_key in ("mistake", "success"):
                 continue
             standard_item[new_key] = item[key]
+
+        # Record the real (pre-pad) action dimensionality so per-policy MSE on
+        # the velocity field can mask out the zero-pad tail dims. For VQA-style
+        # items where `actions` is already shaped `(chunk, max_action_dim)`,
+        # this yields `max_action_dim` — the existing all-True `action_is_pad`
+        # still drives the loss to zero, so VQA behavior is unchanged.
+        real_action_dim = int(standard_item["actions"].shape[-1])
+        if not 0 < real_action_dim <= self.max_action_dim:
+            # Raise rather than assert so the check survives `python -O`.
+            # An empty trailing dim (`shape == (chunk, 0)`) would silently emit
+            # `real_action_dim=0` and contribute zero gradient at training time —
+            # treat it as a malformed dataset, same as exceeding the upper bound.
+            raise ValueError(
+                f"real action dim {real_action_dim} is outside (0, "
+                f"{self.max_action_dim}] (dataset={getattr(self, 'repo_id', '?')})"
+            )
+        standard_item["real_action_dim"] = torch.tensor(real_action_dim, dtype=torch.long)
 
         # pad state and action vectors
         standard_item["state"] = self.pad_vector(standard_item["state"], self.max_state_dim)
@@ -841,6 +1028,25 @@ class BaseDataset(torch.utils.data.Dataset):
             if isinstance(value, torch.Tensor) and value.dtype.is_floating_point:
                 standard_item[key] = value.to(dtype=torch.bfloat16)
 
+        # Provenance fields (part of the standard data format). `source` is the
+        # dataset's identity (repo_id for LeRobotDataset, the dataset key for
+        # VQA), so a sample's origin survives into the training batch — useful
+        # for debugging which dataset/frame produced an outlier. NOTE: two
+        # mixture entries sharing a repo_id and control_mode emit an identical
+        # `source`; per-entry attribution (e.g. the outlier-debug pipeline)
+        # must use the mixture-level `dataset_repo_id` that `_TaggedDataset`
+        # injects at the wrapping layer instead. `episode_index`
+        # / `frame_index` are plain ints (default-collate to a (B,) int64
+        # tensor); VQA / missing values emit the sentinel -1 so a heterogeneous
+        # LeRobot+VQA batch stays schema-aligned under default collation.
+        standard_item["source"] = self._get_feature_mapping_key()
+        ep = item.get("episode_index")
+        standard_item["episode_index"] = (
+            int(ep.item() if torch.is_tensor(ep) else ep) if ep is not None else -1
+        )
+        fr = item.get("frame_index")
+        standard_item["frame_index"] = int(fr.item() if torch.is_tensor(fr) else fr) if fr is not None else -1
+
         return standard_item
 
     def _emit_optional_keys(self, item: dict, standard_item: dict) -> None:
@@ -853,9 +1059,28 @@ class BaseDataset(torch.utils.data.Dataset):
         pad signal — a consumer seeing ``""`` can assume the field was
         unavailable or was masked this step.
 
+        ``fps`` (the *effective* per-sample frame rate — ``action_freq`` if
+        set on the mixture, else the dataset's native ``meta.fps``) is
+        emitted as a ``torch.long`` scalar alongside ``fps_is_pad`` when
+        ``self.emit_fps`` is True. Unlike the other metadata fields,
+        ``fps`` does **not** participate in the dropout rolls — it's an
+        intrinsic property of the (possibly resampled) chunk, not a noisy
+        label — so it's always non-padded for samples that have a real
+        frame rate. Samples from VQA datasets (where
+        :attr:`DatasetMetadata.fps` is ``None``) emit
+        ``fps=0, fps_is_pad=True`` so a heterogeneous VLA + VQA mixture
+        stays schema-aligned across the batch. Set ``emit_fps=False`` on
+        the mixture to omit the keys entirely (the policy's
+        ``prepare_metadata`` falls through to its default-pad path).
+
         Dropout order:
-            1. ``history_state_drop_prob``: zero ``state`` and historical camera
-               frames; mark ``obs_history_is_pad`` all True.
+            1. ``history_state_drop_prob``: mark ``obs_history_is_pad`` all True
+               (the policy masks the historical steps) and zero the historical
+               camera frames. ``state`` is left intact here — the dropped history
+               is zeroed *after* normalization inside the policy's
+               ``embed_prefix``, since zeroing a raw ``state`` before MEAN_STD
+               normalization would map 0 to ``-mean/std``. The current step
+               (current state + current camera frame) is always kept.
             2. ``subgoal_drop_prob``: zero every ``subgoalK`` and set the
                single ``subgoal_is_pad`` flag to True (subgoals are all-or-none).
             3. ``response_drop_prob``: only when subgoals were NOT dropped, mask
@@ -863,6 +1088,7 @@ class BaseDataset(torch.utils.data.Dataset):
             4. ``metadata_drop_all_prob``: mask {speed, mistake, quality,
                robot_type, control_mode} together. If this didn't fire,
                ``metadata_drop_each_prob`` rolls independently for each field.
+               ``fps`` is **not** included in these rolls.
 
         Dropout rolls use the default torch RNG (auto-seeded per worker).
 
@@ -885,10 +1111,15 @@ class BaseDataset(torch.utils.data.Dataset):
                 return False
             return bool(torch.rand(()) < prob)
 
-        # (1) History + observation.state drop.
+        # (1) History drop. Mark the historical observation steps as padded via
+        # `obs_history_is_pad` (the policy masks them out) and zero the historical
+        # *camera* frames. We deliberately do NOT zero `state` here: state is
+        # MEAN_STD-normalized downstream, so zeroing a raw state would map
+        # 0 -> -mean/std (an out-of-distribution extreme). The dropped history is
+        # instead zeroed *after* normalization inside the policy's `embed_prefix`.
+        # The current step — current state and current camera frame — is kept.
         drop_hist = _roll(self.history_state_drop_prob)
         if drop_hist:
-            standard_item["state"] = torch.zeros_like(standard_item["state"])
             if self.n_obs_history is not None:
                 standard_item["obs_history_is_pad"] = torch.ones(self.n_obs_history, dtype=torch.bool)
                 if self.n_obs_history > 1:
@@ -953,6 +1184,27 @@ class BaseDataset(torch.utils.data.Dataset):
             drop_this = drop_meta_all or _roll(self.metadata_drop_each_prob)
             standard_item[key] = "" if drop_this else val
 
+        # (6) Effective fps: the rate the action chunk actually runs at after
+        # any mixture-level resampling. When `action_freq` is set, every
+        # dataset's chunks are nearest-neighbor resampled to that rate by
+        # `resolve_delta_timestamps`, so tokenizing the dataset's native
+        # `meta.fps` would mislead the policy (the chunk timing differs).
+        # When `action_freq is None` (no resampling), the chunk runs at the
+        # dataset's native rate. Datasets without a temporal axis (VQA;
+        # `DatasetMetadata.fps` returns ``None``) emit pad so heterogeneous
+        # VLA + VQA mixtures stay schema-aligned across the batch. Always
+        # non-pad (no dropout) for real-rate samples when emit_fps is
+        # enabled on the mixture.
+        if self.emit_fps:
+            native_fps = self.meta.fps
+            if native_fps is None:
+                standard_item["fps"] = torch.tensor(0, dtype=torch.long)
+                standard_item["fps_is_pad"] = torch.tensor(True)
+            else:
+                effective_fps = int(self._action_freq) if self._action_freq is not None else int(native_fps)
+                standard_item["fps"] = torch.tensor(effective_fps, dtype=torch.long)
+                standard_item["fps_is_pad"] = torch.tensor(False)
+
     def resize_with_pad(self, img, width, height, pad_value=0) -> torch.Tensor:
         """Resize an image to target dimensions with padding.
 
@@ -1007,6 +1259,58 @@ class BaseDataset(torch.utils.data.Dataset):
         new_vector = torch.zeros(*shape, dtype=vector.dtype, device=vector.device)
         new_vector[..., :current_dim] = vector
         return new_vector
+
+
+def resolve_selected_episodes(
+    all_episodes: Iterable[int],
+    episodes: list[int] | None,
+    excluded_episodes: list[int] | None,
+    repo_id: str = "",
+) -> list[int] | None:
+    """Resolve the effective episode list for a dataset selection.
+
+    The selection is ``(episodes if not None else all_episodes)`` minus
+    ``excluded_episodes``. ``excluded_episodes`` takes precedence: an index
+    present in both is dropped. Returns a sorted list, or ``None`` when no
+    selection is active (``episodes`` is None and ``excluded_episodes`` is
+    empty), meaning "use every episode".
+
+    Raises:
+        ValueError: if the denylist removes every selected episode.
+    """
+    if not excluded_episodes:
+        return sorted(episodes) if episodes is not None else None
+    excluded = set(excluded_episodes)
+    base = list(episodes) if episodes is not None else list(all_episodes)
+    kept = sorted(e for e in base if e not in excluded)
+    if not kept:
+        raise ValueError(
+            f"excluded_episodes removed every episode from {repo_id!r} "
+            f"(base={len(base)} episodes, excluded={sorted(excluded)})."
+        )
+    return kept
+
+
+def aggregate_selected_stats(
+    meta: "LeRobotDatasetMetadata",
+    episodes: list[int] | None = None,
+    excluded_episodes: list[int] | None = None,
+) -> dict[str, dict[str, np.ndarray]]:
+    """Per-feature stats aggregated over the SELECTED episodes.
+
+    Falls back to ``meta.stats`` (the full-dataset aggregate) when no selection
+    is active, or when the dataset predates per-episode stats (v2.0, which has
+    nothing to recompute from). Mirrors the propagation done in
+    ``LeRobotDataset.__init__`` so off-line consumers (the FAST/BPE tokenizer
+    fit, the norm-distribution diagnostic) normalize over the same episodes the
+    policy trains on.
+    """
+    selected = resolve_selected_episodes(
+        meta.episodes, episodes, excluded_episodes, getattr(meta, "repo_id", "")
+    )
+    if selected is None or meta._version < packaging.version.parse("v2.1"):
+        return meta.stats
+    return aggregate_stats([meta.episodes_stats[ep_idx] for ep_idx in selected])
 
 
 class LeRobotDataset(BaseDataset):
@@ -1077,6 +1381,7 @@ class LeRobotDataset(BaseDataset):
         repo_id: str,
         root: str | Path | None = None,
         episodes: list[int] | None = None,
+        excluded_episodes: list[int] | None = None,
         image_transforms: Callable | None = None,
         delta_timestamps: dict[str, np.ndarray | list[float]] | None = None,
         delta_timestamps_std: dict[str, np.ndarray | list[float]] | None = None,
@@ -1092,6 +1397,9 @@ class LeRobotDataset(BaseDataset):
         sample_start_mask_key: str | None = None,
         standardize: bool = True,
         return_advantage_input: bool = False,
+        skip_timestamp_check: bool = False,
+        prompt_substitutions: dict[str, list[str]] | None = None,
+        data_features_name_mapping: dict[str, str] | None = None,
     ):
         """Initialize LeRobotDataset.
 
@@ -1179,6 +1487,9 @@ class LeRobotDataset(BaseDataset):
                 '~/.cache/huggingface/opentau'.
             episodes (list[int] | None, optional): If specified, this will only load episodes specified by
                 their episode_index in this list. Defaults to None.
+            excluded_episodes (list[int] | None, optional): Episode indices to drop. Takes precedence over
+                ``episodes`` (an index present in both is excluded); when ``episodes`` is None the denylist
+                is applied to the full episode list. Defaults to None.
             image_transforms (Callable | None, optional): You can pass standard v2 image transforms from
                 torchvision.transforms.v2 here which will be applied to visual modalities (whether they come
                 from videos or images). Defaults to None.
@@ -1218,10 +1529,33 @@ class LeRobotDataset(BaseDataset):
                 the full episode rows, so action chunks can include rows where the mask is false.
             standardize (bool, Optional): Flag to enable standardization in `__getitem__`. Defaults to True.
             return_advantage_input (bool, Optional): Flag to return advantage inputs ("success", "episode_end_idx", "current_idx", "last_step", "episode_index", "timestamp", ). Defaults to False. Ignored if standardize is False.
+            skip_timestamp_check (bool, Optional): If True, bypass the load-time
+                ``check_timestamps_sync`` call (a warning is logged). Frame-to-frame
+                spacing is NOT verified against ``1/fps``; downstream
+                ``delta_timestamps`` lookups may sample unintended frames. Defaults
+                to False. Does not affect the record-time check inside
+                ``add_episode``.
+            prompt_substitutions (dict[str, list[str]] | None, optional): Mapping from
+                an on-disk task string (exact match against ``meta.tasks``) to a
+                non-empty list of non-empty substitute prompts. During ``__getitem__`` a matching
+                sample's task is ALWAYS replaced by a uniform random draw from its list
+                (gated by ``self.enable_prompt_substitution``); unmapped tasks pass
+                through unchanged. Keys matching no on-disk task string raise a
+                ``ValueError`` at init. Defaults to None.
+            data_features_name_mapping (dict[str, str] | None, optional): This
+                instance's standard-role -> dataset-column mapping. When set it
+                wins over the process-global ``DATA_FEATURES_NAME_MAPPING``
+                registry (see :meth:`BaseDataset._get_name_map`), so two
+                mixture entries sharing a ``repo_id`` and ``control_mode`` can
+                declare different mappings (e.g. two camera views of the same
+                repo) without clobbering each other. ``None`` (default) falls
+                back to the registry.
         """
         super().__init__(cfg)
         self.cfg = cfg
         self.repo_id = repo_id
+        if data_features_name_mapping is not None:
+            self._data_features_name_mapping = dict(data_features_name_mapping)
         self.root = Path(root) if root else HF_OPENTAU_HOME / repo_id
         self.image_transforms = image_transforms
         self.delta_timestamps_params = self.compute_delta_params(
@@ -1230,8 +1564,21 @@ class LeRobotDataset(BaseDataset):
             delta_timestamps_lower,
             delta_timestamps_upper,
         )
-        self.episodes = episodes
+        # Sort episodes here so that hf_dataset row layout (sorted by
+        # episode_index after the glob in load_hf_dataset) stays aligned with
+        # episode_data_index["from"/"to"] (built in self.episodes order in
+        # get_episode_data_index). Mismatched order would silently return
+        # rows from the wrong episode for callers that pass an unsorted list.
+        #
+        # `self.episodes` is backfilled with the full episode list further down
+        # when it is None (so downstream indexing always has a concrete list),
+        # which destroys the "no subset requested" signal. Capture it now so
+        # `download_episodes` can still distinguish a whole-repo pull from a
+        # subset pull.
+        self._episodes_were_specified = episodes is not None
+        self.episodes = sorted(episodes) if episodes is not None else None
         self.tolerance_s = tolerance_s
+        self.skip_timestamp_check = skip_timestamp_check
         self.revision = revision if revision else CODEBASE_VERSION
         self.video_backend = video_backend if video_backend else get_safe_default_codec()
 
@@ -1263,10 +1610,51 @@ class LeRobotDataset(BaseDataset):
 
         self.root.mkdir(exist_ok=True, parents=True)
 
-        # Load metadata
+        # Load metadata. Forward the *original* `revision` (may be None), not the
+        # `CODEBASE_VERSION`-coerced `self.revision`: the metadata constructor
+        # applies the default itself and must see an unset revision to enable its
+        # main/master branch fallback for untagged repos.
         self.meta = LeRobotDatasetMetadata(
-            self.repo_id, self.root, self.revision, force_cache_sync=force_cache_sync
+            self.repo_id, self.root, revision, force_cache_sync=force_cache_sync
         )
+
+        # Resolve config-time prompt substitutions once against the on-disk
+        # task table. Kept off `meta` (shared by reference with the val split
+        # and the v3.0 metadata cache) and keyed by task_index so the
+        # `__getitem__` hot path is a single int lookup.
+        self._prompt_substitutions_by_index: dict[int, list[str]] = {}
+        if prompt_substitutions:
+            for task, subs in prompt_substitutions.items():
+                # Guards direct constructions that bypass `DatasetConfig.__post_init__`;
+                # an empty list would crash cryptically in `torch.randint` at fetch time.
+                if not isinstance(task, str):
+                    raise ValueError(
+                        f"`prompt_substitutions` keys must be on-disk task strings, got "
+                        f"{task!r} for dataset {self.repo_id!r}."
+                    )
+                if not isinstance(subs, list) or not subs or not all(isinstance(s, str) and s for s in subs):
+                    raise ValueError(
+                        f"`prompt_substitutions[{task!r}]` for dataset {self.repo_id!r} must be "
+                        f"a non-empty list of non-empty strings, got {subs!r}."
+                    )
+            on_disk_tasks = set(self.meta.tasks.values())
+            unknown = [t for t in prompt_substitutions if t not in on_disk_tasks]
+            if unknown:
+                near_misses = {u: [t for t in on_disk_tasks if t.strip() == u.strip()] for u in unknown}
+                raise ValueError(
+                    f"`prompt_substitutions` for dataset {self.repo_id!r} contains keys matching "
+                    f"no on-disk task string (exact match, {len(self.meta.tasks)} tasks on disk): "
+                    f"{[repr(u) for u in unknown]}. Whitespace near-misses: {near_misses}. "
+                    f"Check for typos/trailing whitespace in the config."
+                )
+            # A v2.x tasks.jsonl may map the same task string to several
+            # task_index values (`task_to_task_index` inverts last-wins), so
+            # key the map from every index whose string matches — a single
+            # reverse lookup would leave earlier duplicate indices unswapped.
+            for task_idx, task in self.meta.tasks.items():
+                subs = prompt_substitutions.get(task)
+                if subs is not None:
+                    self._prompt_substitutions_by_index[task_idx] = list(subs)
 
         # Overlay setup: when info.json declares a `videos.source_repo`, all video
         # reads are routed to that upstream repo. Fetch its info.json once (for
@@ -1320,9 +1708,63 @@ class LeRobotDataset(BaseDataset):
                 self.repo_id,
             )
 
+        # The `success` role expects an episode-constant column: it feeds the
+        # value-function return bins and the derived `mistake` metadata, both
+        # episode-level outcomes. A genuinely per-frame column (e.g. a
+        # terminal-only success marker) would silently yield per-frame
+        # outcomes, so where genuinely per-episode min/max aggregates exist
+        # (v2.1+ `episodes_stats`; the v2.0 backward-compatible path only
+        # replicates the global aggregate), prove constancy at load time.
+        success_col = self._get_name_map(strict=False).get("success")
+        if (
+            success_col is not None
+            and self.meta._version >= packaging.version.parse("v2.1")
+            and getattr(self.meta, "episodes_stats", None)
+            and self.repo_id not in _SUCCESS_ROLE_WARNED
+        ):
+            varying, checked = self._count_success_role_varying_episodes(
+                self.meta.episodes_stats, success_col
+            )
+            if varying:
+                _SUCCESS_ROLE_WARNED.add(self.repo_id)
+                logging.warning(
+                    "Dataset %r: column %r mapped to the `success` role varies within %d/%d episodes. "
+                    "The role expects an episode-constant outcome; value-function return bins and the "
+                    "derived `mistake` metadata will follow whichever frame is sampled.",
+                    self.repo_id,
+                    success_col,
+                    varying,
+                    checked,
+                )
+
+        # Resolve the effective episode set: `(episodes or all) - excluded`,
+        # with `excluded_episodes` taking precedence (see
+        # `resolve_selected_episodes`). Done before the stats block below so the
+        # selected-episode aggregate — and the frames actually loaded — exclude
+        # the denied set.
+        selected = resolve_selected_episodes(
+            self.meta.episodes, self.episodes, excluded_episodes, self.repo_id
+        )
+        if selected is not None:
+            self.episodes = selected
+            # An explicit subset now exists, so download only the kept episodes.
+            self._episodes_were_specified = True
+
         if self.episodes is not None and self.meta._version >= packaging.version.parse("v2.1"):
-            episodes_stats = [self.meta.episodes_stats[ep_idx] for ep_idx in self.episodes]
-            self.stats = aggregate_stats(episodes_stats)
+            self.stats = aggregate_stats([self.meta.episodes_stats[ep_idx] for ep_idx in self.episodes])
+            # Propagate the selected-episode aggregate onto the metadata so the
+            # mixture normalizer (which pools `ds.meta.stats`) reflects the
+            # episodes actually trained on, not the full on-disk dataset.
+            # Out-of-selection / denylisted episodes otherwise poison the
+            # normalization std. The ImageNet camera override in
+            # datasets/factory.py runs afterward and layers onto this same dict.
+            # (v2.0 datasets have no per-episode stats, so this block is skipped
+            # and meta.stats stays the global aggregate.) This intentionally
+            # aliases `self.stats` and `self.meta.stats` to one object; nothing
+            # reads the `LeRobotDataset.stats` attribute for normalization, so
+            # the shared reference (later padded in place by the mixture) is
+            # benign.
+            self.meta.stats = self.stats
 
         if self.episodes is None:
             self.episodes = list(self.meta.episodes)
@@ -1334,7 +1776,10 @@ class LeRobotDataset(BaseDataset):
             assert all((self.root / fpath).is_file() for fpath in self.get_episodes_file_paths())
             self.hf_dataset = self.load_hf_dataset()
         except (AssertionError, FileNotFoundError, NotADirectoryError):
-            self.revision = get_safe_version(self.repo_id, self.revision)
+            if is_valid_version(self.revision):
+                self.revision = get_safe_version(
+                    self.repo_id, self.revision, allow_branch_fallback=not revision
+                )
             self.download_episodes(download_videos)
             self.hf_dataset = self.load_hf_dataset()
 
@@ -1343,12 +1788,34 @@ class LeRobotDataset(BaseDataset):
 
         # Check timestamps
         # If transform is set, with_transform will decode all columns of a row before returning the desired column(s).
-        no_transform_ds = self.hf_dataset.with_transform(None).with_format("numpy")
-        logging.info("Checking timestamps synchronization...")
-        timestamps = np.asarray(no_transform_ds["timestamp"], dtype=np.float32)
-        episode_indices = np.asarray(no_transform_ds["episode_index"], dtype=np.int64)
-        ep_data_index_np = {k: t.numpy() for k, t in self.episode_data_index.items()}
-        check_timestamps_sync(timestamps, episode_indices, ep_data_index_np, self.fps, self.tolerance_s)
+        if self.skip_timestamp_check:
+            # ``skip_timestamp_check`` is a mixture-wide decision and the
+            # message is identical for every dataset, so emit it once per
+            # process and only on the main rank. Naive per-dataset / per-rank
+            # logging floods the run log with ``num_processes`` ×
+            # ``num_datasets`` copies of the same line (392 × 8 ≈ 3K for a
+            # wide pretraining mixture). Falls through to logging when no
+            # Accelerator is set (single-process dev / tests).
+            global _SKIP_TIMESTAMP_WARNED
+            acc = get_proc_accelerator()
+            if not _SKIP_TIMESTAMP_WARNED and (acc is None or acc.is_main_process):
+                _SKIP_TIMESTAMP_WARNED = True
+                logging.warning(
+                    "skip_timestamp_check=True is in effect for one or more "
+                    "datasets in this mixture (e.g. %s). Frame-to-frame "
+                    "spacing is NOT verified against 1/fps; downstream "
+                    "delta_timestamps lookups may sample unintended frames.",
+                    self.repo_id,
+                )
+        else:
+            # "arrow" (columnar), not "numpy": with_format("numpy")[col] row-formats
+            # the whole table (O(rows) Python) -- very slow on large v3.0 datasets.
+            no_transform_ds = self.hf_dataset.with_transform(None).with_format("arrow")
+            logging.info("Checking timestamps synchronization...")
+            timestamps = np.asarray(no_transform_ds["timestamp"], dtype=np.float32)
+            episode_indices = np.asarray(no_transform_ds["episode_index"], dtype=np.int64)
+            ep_data_index_np = {k: t.numpy() for k, t in self.episode_data_index.items()}
+            check_timestamps_sync(timestamps, episode_indices, ep_data_index_np, self.fps, self.tolerance_s)
 
         # Per-episode caches used by the optional-key emission path. Populated
         # from meta/episodes.jsonl annotations when present, else filled with
@@ -1362,6 +1829,41 @@ class LeRobotDataset(BaseDataset):
             if starts is None or len(starts) == 0:
                 starts = [0]
             self.segment_starts_by_episode[ep] = np.asarray(starts, dtype=np.int64)
+
+        # Per-task percentile lookup for `speed_raw`. Computed once per
+        # dataset on first load and persisted to meta/speed_percentiles.jsonl
+        # (rank-gated + atomic-write); subsequent loads just read the file.
+        # See opentau.datasets.speed_percentiles for the bucketing scheme.
+        # Both the percentile compute and the per-episode pre-fill below
+        # consume `self.episode_lengths` so the two paths can't drift on
+        # what counts as an "episode length".
+        self.episode_to_task_index: dict[int, int] = episode_to_task_index_from_hf_dataset(
+            hf_dataset=self.hf_dataset,
+            episodes=self.episodes,
+            episode_data_index=self.episode_data_index,
+            epi2idx=self.epi2idx,
+            valid_task_indices=set(self.meta.task_to_task_index.values()),
+        )
+        self.speed_percentiles_by_task: dict[int, list[float] | None] = load_or_compute_speed_percentiles(
+            root=self.root,
+            episode_lengths=self.episode_lengths,
+            episode_to_task_index=self.episode_to_task_index,
+            task_to_task_index=self.meta.task_to_task_index,
+        )
+        # Pre-compute the bucket per episode so __getitem__ stays a dict
+        # lookup. Episodes whose task_index pointed at a row missing from
+        # tasks.jsonl, and tasks missing from the on-disk percentile file
+        # (possible after hand-editing), both land at SPARSE_TASK_BUCKET.
+        self.speed_raw_by_episode: dict[int, int] = {}
+        for ep in self.episodes:
+            task_idx = self.episode_to_task_index.get(ep)
+            if task_idx is None:
+                self.speed_raw_by_episode[ep] = SPARSE_TASK_BUCKET
+                continue
+            self.speed_raw_by_episode[ep] = bucket_episode_length(
+                self.episode_lengths[ep],
+                self.speed_percentiles_by_task.get(task_idx),
+            )
 
         # One memory string per segment. Read once from the parquet's "memory"
         # column at segment-start indices so __getitem__ can resolve
@@ -1463,20 +1965,76 @@ class LeRobotDataset(BaseDataset):
             ignore_patterns=ignore_patterns,
         )
 
+    @on_accelerate_main_proc(local=True, _sync=True)
+    def download_files(self, files: list[str]) -> None:
+        """Fetch the files from `files` that are missing on disk, one `hf_hub_download` each.
+
+        `snapshot_download(allow_patterns=<thousands of explicit paths>)` spends
+        many minutes GIL-held and I/O-idle inside `filter_repo_objects`, whose
+        fnmatch loop is O(repo_files x patterns) — long enough to trip the NCCL
+        watchdog while sibling ranks wait at the `_sync` broadcast.
+        `hf_hub_download` targets each file by exact path, skipping the filter
+        entirely; a thread pool overlaps the network round-trips (the GIL is
+        released during I/O).
+        """
+        if not files:
+            return
+        # `hf_hub_download` issues a network metadata request per file even
+        # when the file is already in `local_dir`. Calling it for an
+        # already-complete episode set burns one HF API request per file and
+        # trips the 3000 req / 5 min rate limit (429). Skip files already on
+        # disk — when the selected episodes were pre-downloaded this is a
+        # no-op that makes zero requests.
+        # Dedup: v3.0 maps many episodes to one consolidated file, so the
+        # per-episode path list repeats files; collapse before fetching to avoid
+        # racing concurrent downloads of the same path (v2.1 has no dups -> no-op).
+        missing = list(dict.fromkeys(f for f in files if not (self.root / f).is_file()))
+        if not missing:
+            return
+        logging.info(
+            "%s: %d/%d episode files absent on disk, downloading them",
+            self.repo_id,
+            len(missing),
+            len(files),
+        )
+
+        def _fetch(fpath: str) -> None:
+            hf_hub_download(
+                repo_id=self.repo_id,
+                filename=fpath,
+                repo_type="dataset",
+                revision=self.revision,
+                local_dir=self.root,
+            )
+
+        with ThreadPoolExecutor(max_workers=_DOWNLOAD_MAX_WORKERS) as pool:
+            # list() forces the lazy map so any per-file failure propagates.
+            list(pool.map(_fetch, missing))
+
     def download_episodes(self, download_videos: bool = True) -> None:
         """Downloads the dataset from the given 'repo_id' at the provided version. If 'episodes' is given, this
         will only download those episodes (selected by their episode_index). If 'episodes' is None, the whole
-        dataset will be downloaded. Thanks to the behavior of snapshot_download, if the files are already present
-        in 'local_dir', they won't be downloaded again.
+        dataset will be downloaded. Already-present files in 'local_dir' are not re-downloaded.
         """
         # TODO(rcadene, aliberts): implement faster transfer
         # https://huggingface.co/docs/huggingface_hub/en/guides/download#faster-downloads
-        files = None
-        ignore_patterns = None if download_videos else "videos/"
-        if self.episodes is not None:
-            files = self.get_episodes_file_paths()
-
-        self.pull_from_repo(allow_patterns=files, ignore_patterns=ignore_patterns)
+        if not self._episodes_were_specified:
+            # Whole-dataset download: snapshot_download with no allow_patterns
+            # has nothing to filter, so there is no filter_repo_objects blowup,
+            # and it lists the repo tree in O(1) API calls instead of one
+            # metadata request per file. `self.episodes` has been backfilled to
+            # the full list by now, so branch on the construction-time flag.
+            ignore_patterns = None if download_videos else "videos/"
+            self.pull_from_repo(ignore_patterns=ignore_patterns)
+            return
+        # Episode subset: download exactly the needed files directly. Passing
+        # the explicit per-episode path list to snapshot_download as
+        # allow_patterns triggers a pathologically slow filter_repo_objects
+        # scan (see download_files).
+        files = self.get_episodes_file_paths()
+        if not download_videos:
+            files = [f for f in files if not f.startswith("videos/")]
+        self.download_files(files)
 
     def get_episodes_file_paths(self) -> list[str]:
         """Get file paths for all selected episodes.
@@ -1502,15 +2060,92 @@ class LeRobotDataset(BaseDataset):
         return fpaths
 
     def load_hf_dataset(self) -> datasets.Dataset:
-        """hf_dataset contains all the observations, states, actions, rewards, etc."""
-        if self.episodes is None:
-            path = str(self.root / "data")
-            hf_dataset = load_dataset("parquet", data_dir=path, split="train")
-        else:
-            files = [str(self.root / self.meta.get_data_file_path(ep_idx)) for ep_idx in self.episodes]
-            hf_dataset = load_dataset("parquet", data_files=files, split="train")
+        """hf_dataset contains all the observations, states, actions, rewards, etc.
 
-        # TODO(aliberts): hf_dataset.set_format("torch")
+        Loads the per-episode parquet files via `load_dataset("parquet", ...)`,
+        which builds a memory-mapped Arrow cache under `$HF_HOME/datasets/`. The
+        cache costs disk (~1-5x the parquet, compression-dependent — see #277)
+        and nothing prunes it, so a multi-hundred-GB mixture needs that much
+        extra disk provisioned. In exchange the loaded dataset is genuinely
+        memory-mapped (resident pages are file-backed and reclaimable), so RAM
+        stays bounded by the OS page cache rather than the dataset size. That is
+        essential here: 8 ranks each load the full mixture, and the
+        multi-hundred-GB video repos would otherwise OOM the node. A hand-rolled
+        `pa_ds.to_table()` + `Dataset(table)` (or streaming to a self-written
+        Arrow IPC file + `Dataset.from_file`) was tried and both materialised
+        into anonymous RAM instead of mmapping — `load_dataset` routes through
+        HF's ParquetDatasetBuilder, whose Arrow cache `Dataset.from_file` *does*
+        memory-map correctly.
+
+        Schema is inferred from the parquet files themselves; it is intentionally
+        not validated against `meta/info.json`. So a parquet/`info.json` mismatch
+        now loads silently — the parquet's own schema wins and `info.json` is no
+        longer authoritative. A mismatch *between* the parquet files of a single
+        dataset still fails, but as a `load_dataset` concatenation error rather
+        than the old explicit feature-cast error.
+
+        Files are passed in sorted-episode order so the hf_dataset row layout
+        stays aligned with `episode_data_index["from"/"to"]` — see the
+        `sorted(episodes)` note in __init__. `self.episodes` is always a concrete
+        list here: __init__ backfills it with the full episode list before this
+        method is ever called.
+        """
+        if self.meta._is_v30:
+            return self._load_hf_dataset_v30()
+
+        files = [str(self.root / self.meta.get_data_file_path(ep_idx)) for ep_idx in self.episodes]
+        if not files:
+            raise FileNotFoundError(f"No parquet files for {self.repo_id} under {self.root}")
+        hf_dataset = load_dataset("parquet", data_files=files, split="train")
+        hf_dataset.set_transform(hf_transform_to_torch)
+        return hf_dataset
+
+    def _load_hf_dataset_v30(self) -> datasets.Dataset:
+        """Load consolidated v3.0 data files and compact to the selected episodes.
+
+        v3.0 packs many episodes per parquet, so we load the deduped set of
+        consolidated files covering ``self.episodes`` (the same set
+        ``get_episodes_file_paths`` downloads) and then keep only the rows whose
+        ``episode_index`` is selected. Files are read in ascending
+        ``(chunk, file)`` order and episodes within a file are ascending, so the
+        kept rows come out in ascending-episode order == ``sorted(self.episodes)``
+        order. The existing ``get_episode_data_index`` (cumsum of per-episode
+        ``length``) and the row-layout invariant therefore hold exactly as for
+        v2.1 — no global-index bookkeeping is needed.
+
+        ``load_dataset("parquet", ...)`` is kept for its mmap behavior (see the
+        ``load_hf_dataset`` docstring); ``Dataset.select`` returns an
+        indices-mapped view over that same mmap-backed Arrow table, so RAM stays
+        bounded even when a consolidated file is only partially selected.
+        """
+        files = sorted({str(self.root / self.meta.get_data_file_path(ep_idx)) for ep_idx in self.episodes})
+        if not files:
+            raise FileNotFoundError(f"No parquet files for {self.repo_id} under {self.root}")
+        hf_dataset = load_dataset("parquet", data_files=files, split="train")
+
+        # episode_data_index (built from per-episode `length` cumsum) and the
+        # row-alignment invariant require the loaded rows to be ascending by
+        # episode_index: (chunk, file) file order == episode order, ascending
+        # within each file. Assert it so a malformed layout fails loudly here
+        # rather than silently desyncing per-dataset metrics (CLAUDE.md §5).
+        # Read `episode_index` via the columnar "arrow" formatter, NOT
+        # `with_format("numpy")[col]`: the latter row-formats/decodes the entire
+        # table (O(rows) Python), which is pathologically slow on large
+        # consolidated v3.0 splits -- tens of minutes for a ~29M-row file set vs.
+        # milliseconds here. `np.asarray` converts the Arrow column in one shot.
+        ep_col = np.asarray(hf_dataset.with_format("arrow")["episode_index"]).reshape(-1)
+        if ep_col.size and not np.all(ep_col[:-1] <= ep_col[1:]):
+            raise RuntimeError(
+                f"{self.repo_id}: v3.0 data rows are not ordered by ascending episode_index; "
+                "episode_data_index would desync. Check the consolidated data-file ordering."
+            )
+        # A consolidated file may also hold unselected episodes (subset load), so
+        # drop their rows to keep the row layout aligned with the selected-episode
+        # episode_data_index. Full loads keep every row.
+        keep_mask = np.isin(ep_col, np.asarray(sorted(self.episodes)))
+        if not keep_mask.all():
+            hf_dataset = hf_dataset.select(np.nonzero(keep_mask)[0].tolist())
+
         hf_dataset.set_transform(hf_transform_to_torch)
         return hf_dataset
 
@@ -1766,6 +2401,11 @@ class LeRobotDataset(BaseDataset):
         item = {}
         for vid_key, query_ts in query_timestamps.items():
             video_path = self._resolve_video_path(ep_idx, vid_key)
+            # v3.0 packs many episodes into one mp4; shift the episode-relative
+            # query timestamps by this episode's offset into the consolidated
+            # file. Absent (v2.1 per-episode mp4) the offset is 0.0 -> unchanged.
+            ts_offset = float(self.meta.episodes[ep_idx].get(f"videos/{vid_key}/from_timestamp", 0.0) or 0.0)
+            query_ts = np.asarray(query_ts, dtype=np.float64) + ts_offset
             frame_indices_soft = query_ts * self.fps
             if self.image_resample_strategy == "linear":
                 frame_indices_floor = np.floor(frame_indices_soft).astype(int)
@@ -1828,15 +2468,23 @@ class LeRobotDataset(BaseDataset):
         current segment (clipped to the episode's last frame). Otherwise samples
         a timestamp uniformly in ``[t, t + 4s]`` (wall-clock) and converts it to
         a frame index, clipping to the current segment end and the episode end.
+
+        Episodes that have no ``segments`` annotation in ``episodes.jsonl``
+        skip segment-aware clipping entirely and fall back to a fixed
+        ~4-seconds-ahead subgoal frame (clipped to the episode end). This
+        keeps subgoal supervision available on legacy datasets that never
+        wrote per-episode segment boundaries.
         """
         ep_length = self.episode_lengths[ep_idx]
+        window_frames = int(round(4.0 * self.fps))
+        if "segments" not in self.meta.episodes[ep_idx]:
+            return min(frame_in_ep + window_frames, ep_length - 1)
         seg_idx = self._lookup_segment_index(ep_idx, frame_in_ep)
         seg_end_excl = self._segment_end_in_ep(ep_idx, seg_idx)
         upper = min(seg_end_excl, ep_length) - 1  # inclusive upper bound.
         upper = max(upper, frame_in_ep)
         if at_end_of_segment:
             return upper
-        window_frames = int(round(4.0 * self.fps))
         top = min(frame_in_ep + window_frames, upper)
         if top <= frame_in_ep:
             return frame_in_ep
@@ -1846,47 +2494,59 @@ class LeRobotDataset(BaseDataset):
     def _load_subgoal_frames(self, ep_idx: int, frame_in_ep: int) -> dict[str, torch.Tensor]:
         """Decode subgoal frames — one per camera slot — for this sample.
 
-        Subgoal image paths must be declared in ``meta/info.json`` under the
-        ``subgoals`` key. When the key is missing (the state of every
-        LeRobot dataset today), we assume no subgoal images exist and return
-        ``{}``; :meth:`BaseDataset._emit_optional_keys` then emits
-        ``subgoal_is_pad=True`` for every slot. Datasets opt in by adding
-        the key to info.json.
+        Subgoal supervision is always-on for any dataset that exposes camera
+        keys; the dedicated ``subgoals`` info.json declaration that the older
+        pi07_paligemma path required is no longer consulted. Datasets without
+        any cameras (``self.num_cams == 0`` or empty
+        ``self.meta.camera_keys``) still return ``{}``, which lets
+        :meth:`BaseDataset._emit_optional_keys` emit ``subgoal_is_pad=True``
+        for every slot.
 
-        When the key IS present:
+        Behavior for camera-bearing datasets:
         - The at-end-of-segment vs uniform sampling roll happens ONCE per
           ``__getitem__`` call (shared across all camera slots); each slot
-          decodes the frame from its own video.
+          fetches the frame from its own source — video file for ``video``
+          dtype features, parquet row for ``image`` dtype features (the
+          latter share the same within-episode frame index).
         - Drop-roll is short-circuited here so a dropped subgoal skips the
-          per-camera ``_query_videos`` decode. When
+          per-camera decode/lookup. When
           ``self.enable_optional_key_dropout`` is False (e.g. the validation
           subset), drop is never rolled — the frame-selection randomness
           stays live because it's about which future frame to read, not
           masking.
-        - Episodes with no ``segments`` entry in ``episodes.jsonl`` still
-          skip sampling (no segment boundaries → nothing to clip against).
+        - Episodes with no ``segments`` entry in ``episodes.jsonl`` fall
+          back to a fixed ~4 s lookahead inside ``_sample_subgoal_frame``
+          rather than skipping subgoal loading, so legacy datasets without
+          segment annotations still get supervision.
         """
-        if self.num_cams <= 0 or len(self.meta.video_keys) == 0:
-            return {}
-        if "subgoals" not in self.meta.info:
-            return {}
-        if "segments" not in self.meta.episodes[ep_idx]:
+        if self.num_cams <= 0 or len(self.meta.camera_keys) == 0:
             return {}
         # Roll drop before any video decoding — at `subgoal_drop_prob=0.75` the
         # old ordering threw away 75% of decodes.
         if self.enable_optional_key_dropout and bool(torch.rand(()) < self.subgoal_drop_prob):
             return {}
-        name_map = DATA_FEATURES_NAME_MAPPING[self._get_feature_mapping_key()]
+        name_map = self._get_name_map()
         at_end = bool(torch.rand(()) < self.subgoal_end_of_segment_prob)
         subgoal_frame = self._sample_subgoal_frame(ep_idx, frame_in_ep, at_end_of_segment=at_end)
         ts = subgoal_frame / self.fps
+        ep_start = int(self.episode_data_index["from"][self.epi2idx[ep_idx]].item())
         out: dict[str, torch.Tensor] = {}
+        # ``hf_dataset[idx]`` runs ``hf_transform_to_torch`` over every column of the row, so
+        # it must be done at most once per ``__getitem__`` even when multiple image-dtype
+        # cameras live in the same row.
         for k in range(self.num_cams):
-            vid_key = name_map.get(f"camera{k}")
-            if vid_key is None or vid_key not in self.meta.video_keys:
+            cam_key = name_map.get(f"camera{k}")
+            if cam_key is None:
                 continue
-            frames = self._query_videos({vid_key: np.array([ts])}, ep_idx)
-            out[f"subgoal{k}_raw"] = frames[vid_key]
+            if cam_key in self.meta.video_keys:
+                frames = self._query_videos({cam_key: np.array([ts])}, ep_idx)
+                out[f"subgoal{k}_raw"] = frames[cam_key]
+            elif cam_key in self.meta.image_keys:
+                # Image-dtype cameras are stored per-frame in the parquet
+                # rows of ``hf_dataset``. The within-episode index returned
+                # by ``_sample_subgoal_frame`` maps directly to the absolute
+                # row ``ep_start + subgoal_frame``.
+                out[f"subgoal{k}_raw"] = self.hf_dataset[ep_start + subgoal_frame][cam_key]
         return out
 
     def _add_padding_keys(self, item: dict, padding: dict[str, list[bool]]) -> dict:
@@ -1905,6 +2565,154 @@ class LeRobotDataset(BaseDataset):
 
     def __len__(self):
         return self.num_frames
+
+    def _resolve_task(self, task_idx: int) -> str:
+        """Decode ``task_idx`` to its prompt string, applying config-time
+        prompt substitution.
+
+        A task with an entry in ``prompt_substitutions`` is ALWAYS replaced by
+        a uniform random draw from its substitute list (gated by
+        ``self.enable_prompt_substitution``, which the factory flips off on
+        the validation split); unmapped tasks pass through unchanged. No RNG
+        is consumed on the pass-through path, so configs without substitutions
+        keep a bit-identical RNG stream.
+        """
+        task = self.meta.tasks[task_idx]
+        if self.enable_prompt_substitution and self._prompt_substitutions_by_index:
+            substitutes = self._prompt_substitutions_by_index.get(task_idx)
+            if substitutes is not None:
+                task = substitutes[torch.randint(len(substitutes), ()).item()]
+        return task
+
+    @staticmethod
+    def _resolve_episode_success(
+        item: dict,
+        episodes_info: dict,
+        name_map: dict[str, str],
+        episode_stats: dict[str, dict] | None = None,
+    ) -> bool | None:
+        """Resolve the standard ``success`` role for the current sample.
+
+        ``success`` is the success-polarity counterpart of the ``mistake``
+        role: True means the episode succeeded. Resolution chain (first hit
+        wins):
+
+        1. the frame column mapped to ``success`` in
+           ``data_features_name_mapping`` (e.g. DROID's episode-constant
+           ``is_episode_successful``), read from ``item`` first and from the
+           per-episode ``meta.episodes`` entry second — so one mapping entry
+           covers both storage layouts;
+        2. the mapped column's per-episode ``mean`` aggregate in
+           ``episode_stats`` (one ``meta.episodes_stats`` entry, nested
+           ``{col: {"mean": ...}}``), thresholded at 0.5 — the role expects
+           an episode-constant signal, not a terminal-frame-only marker;
+        3. the OpenTau per-episode convention key ``success`` in
+           ``meta.episodes`` (written by e.g. RECAP-style annotation).
+
+        Args:
+            item: Raw frame dict from ``hf_dataset``.
+            episodes_info: This episode's ``meta.episodes`` record.
+            name_map: Standard-role -> dataset-column mapping.
+            episode_stats: This episode's ``meta.episodes_stats`` entry, or
+                None. Callers must pass only genuinely per-episode stats —
+                the v2.0 backward-compatible path replicates the *global*
+                aggregate per episode, which would resolve every episode to
+                the same outcome.
+
+        Returns None when no source is available, so callers can distinguish
+        "labeled as failed" from "unlabeled".
+        """
+        col = name_map.get("success")
+        if col is not None:
+            value = item.get(col)
+            if value is None:
+                value = episodes_info.get(col)
+            if value is not None:
+                return bool(np.asarray(value).reshape(-1)[0])
+            stat = (episode_stats or {}).get(col, {}).get("mean")
+            if stat is not None:
+                return float(np.asarray(stat).reshape(-1)[0]) >= 0.5
+        value = episodes_info.get("success")
+        if value is not None:
+            return bool(np.asarray(value).reshape(-1)[0])
+        return None
+
+    @staticmethod
+    def _count_success_role_varying_episodes(episodes_stats, success_col: str) -> tuple[int, int]:
+        """Count episodes whose mapped ``success`` column varies within the episode.
+
+        Best-effort constancy proof for the ``success`` role: compares the
+        per-episode ``min``/``max`` aggregates in ``meta.episodes_stats``
+        (nested ``{episode_index: {col: {"min": ..., "max": ...}}}``, the
+        shape emitted by ``load_episodes_stats`` / ``load_episodes_stats_v30``).
+        Episodes without aggregates for the column are skipped, so a zero
+        ``checked`` count means "nothing provable", not "all constant".
+        Callers must pass only genuinely per-episode stats — the v2.0
+        backward-compatible path replicates the *global* aggregate per
+        episode, whose min/max spread would be misread as within-episode
+        variation.
+
+        Args:
+            episodes_stats: Per-episode stats — a mapping keyed by episode
+                index or an iterable of per-episode stats dicts.
+            success_col: Dataset-specific column name mapped to ``success``.
+
+        Returns:
+            ``(varying, checked)`` episode counts.
+        """
+        varying = checked = 0
+        rows = episodes_stats.values() if hasattr(episodes_stats, "values") else episodes_stats
+        for row in rows:
+            entry = row.get(success_col) or {}
+            lo, hi = entry.get("min"), entry.get("max")
+            if lo is None or hi is None:
+                continue
+            checked += 1
+            if float(np.asarray(lo).reshape(-1)[0]) != float(np.asarray(hi).reshape(-1)[0]):
+                varying += 1
+        return varying, checked
+
+    def _episode_stats_for(self, ep_idx: int) -> dict[str, dict] | None:
+        """This episode's ``meta.episodes_stats`` entry, if genuinely per-episode.
+
+        Returns None for pre-v2.1 datasets: their backward-compatible
+        ``episodes_stats`` replicate the global aggregate per episode, which
+        must not be mistaken for an episode-level signal.
+        """
+        if self.meta._version < packaging.version.parse("v2.1"):
+            return None
+        episodes_stats = getattr(self.meta, "episodes_stats", None)
+        return episodes_stats.get(ep_idx) if episodes_stats else None
+
+    def _attach_mistake_raw(self, item: dict, episodes_info: dict, ep_idx: int) -> bool | None:
+        """Attach ``mistake_raw`` from the standard ``mistake``/``success`` roles.
+
+        The mistake-polarity column (mapped via the ``mistake`` role in
+        ``data_features_name_mapping``, defaulting to the literal ``mistake``
+        column written by ``annotate_mistakes.py`` / ``attach_metadata.py``)
+        wins when present — it is segment-grained and deliberately resolved
+        as a frame column only: an episode-level mistake signal is just the
+        inverse of ``success``, so episode-metadata sources belong on the
+        ``success`` role (which gets the full frame -> episode-metadata ->
+        episodes-stats chain). Otherwise a resolved ``success`` role (see
+        :meth:`_resolve_episode_success`) is inverted into an
+        episode-constant ``mistake_raw``. With neither source no key is
+        attached, and ``_emit_optional_keys`` pads the field.
+
+        Returns the resolved ``success`` value (or None) so ``__getitem__``
+        can reuse it for the value-function return bins without re-resolving
+        after ``_to_standard_data_format`` has dropped the raw columns.
+        """
+        name_map = self._get_name_map(strict=False)
+        success = self._resolve_episode_success(
+            item, episodes_info, name_map, episode_stats=self._episode_stats_for(ep_idx)
+        )
+        mistake_col = name_map.get("mistake", "mistake")
+        if mistake_col in item:
+            item["mistake_raw"] = int(item[mistake_col])
+        elif success is not None:
+            item["mistake_raw"] = int(not success)
+        return success
 
     @retry_random_on_failure
     def __getitem__(self, idx) -> dict:
@@ -1943,9 +2751,9 @@ class LeRobotDataset(BaseDataset):
             for cam in image_keys:
                 item[cam] = self.image_transforms(item[cam])
 
-        # Add task as a string
-        task_idx = item["task_index"].item()
-        item["task"] = self.meta.tasks[task_idx]
+        # Add task as a string, applying optional config-time prompt
+        # substitution (see `_resolve_task`).
+        item["task"] = self._resolve_task(item["task_index"].item())
 
         # Squeeze the temporal dimension for features with a single delta timestamp
         for feature, mean in self.delta_timestamps_params[0].items():
@@ -1968,15 +2776,20 @@ class LeRobotDataset(BaseDataset):
             # BaseDataset._emit_optional_keys can apply dropout uniformly.
             ep_start = int(self.episode_data_index["from"][self.epi2idx[ep_idx]].item())
             frame_in_ep = idx - ep_start
+            # Stash the within-episode frame offset (idx - ep_start) under
+            # `frame_index` so `_to_standard_data_format` can emit it as
+            # provenance. The raw hf row also carries a `frame_index` column;
+            # we deliberately use the recomputed offset, which stays correct
+            # even if that column is malformed.
+            item["frame_index"] = frame_in_ep
             if "memory" in item:
                 item["memory_raw"] = str(item["memory"])
-            if "mistake" in item:
-                item["mistake_raw"] = int(item["mistake"])
+            success = self._attach_mistake_raw(item, episodes_info, ep_idx)
             item["next_memory_raw"] = self._lookup_next_memory(ep_idx, frame_in_ep)
             quality = self.meta.episodes[ep_idx].get("quality")
             if quality is not None:
                 item["quality_raw"] = int(quality)
-            item["speed_raw"] = int(round(self.episode_lengths[ep_idx] / 500) * 500)
+            item["speed_raw"] = self.speed_raw_by_episode[ep_idx]
             item.update(self._load_subgoal_frames(ep_idx, frame_in_ep))
 
             item = self._to_standard_data_format(item)
@@ -1987,7 +2800,9 @@ class LeRobotDataset(BaseDataset):
             else:
                 item["advantage"] = torch.tensor(0.0, dtype=torch.bfloat16)
 
-            success = episodes_info.get("success", True)
+            # Resolved by `_attach_mistake_raw` before the raw columns were
+            # dropped; unlabeled episodes count as successful for return bins.
+            success = success if success is not None else True
 
             # only add the below fields to item when training or evaluating the value fns
             if isinstance(self.cfg.policy, ValueConfig):
@@ -2021,7 +2836,13 @@ class LeRobotDataset(BaseDataset):
         return item
 
     def _get_feature_mapping_key(self) -> str:
-        return self.repo_id
+        # Control-mode-aware key so two entries sharing a repo_id but different
+        # action columns (joint vs ee) resolve to their own mapping rather than
+        # colliding on repo_id. Falls back to the plain repo_id key when no
+        # per-control-mode entry is registered (built-in defaults / single-mode
+        # datasets). See `feature_mapping_key`.
+        key = feature_mapping_key(self.repo_id, self.control_mode)
+        return key if key in DATA_FEATURES_NAME_MAPPING else self.repo_id
 
     def __repr__(self):
         feature_keys = list(self.features)
@@ -2557,6 +3378,10 @@ class LeRobotDataset(BaseDataset):
         obj.image_transforms = None
         obj.delta_timestamps_params = obj.compute_delta_params(None, None, None, None)
         obj.episode_data_index = None
+        # `create` bypasses __init__, but `__getitem__` unconditionally routes
+        # the task string through `_resolve_task`, which reads these.
+        obj.enable_prompt_substitution = True
+        obj._prompt_substitutions_by_index = {}
         obj.video_backend = video_backend if video_backend is not None else get_safe_default_codec()
         obj.image_resample_strategy = image_resample_strategy
         obj.vector_resample_strategy = vector_resample_strategy
