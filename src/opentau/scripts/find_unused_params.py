@@ -59,6 +59,17 @@ from opentau.policies.factory import make_policy
 from opentau.utils.utils import init_logging
 
 
+def _weighted_loss_sum(losses: dict[str, torch.Tensor], loss_weighting: dict[str, float]) -> torch.Tensor:
+    tensor_losses = {name: value for name, value in losses.items() if isinstance(value, torch.Tensor)}
+    first = next(iter(tensor_losses.values()))
+    total = first * 0.0
+    for name, value in tensor_losses.items():
+        weight = float(loss_weighting.get(name, 0.0))
+        if weight != 0.0:
+            total = total + weight * value
+    return total
+
+
 def _to_device(obj: Any, device: torch.device) -> Any:
     if isinstance(obj, torch.Tensor):
         return obj.to(device, non_blocking=True) if device.type == "cuda" else obj
@@ -109,7 +120,7 @@ def find(cfg: TrainPipelineConfig):
 
     logging.info("Running one forward + backward...")
     losses = policy.forward(batch)
-    loss = cfg.loss_weighting["MSE"] * losses["MSE"] + cfg.loss_weighting["CE"] * losses["CE"]
+    loss = _weighted_loss_sum(losses, cfg.loss_weighting)
     # Don't use any optimizer / scaler — just raw autograd.
     loss.backward()
 

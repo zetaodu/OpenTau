@@ -23,8 +23,10 @@
 import builtins
 import logging
 import math
+import os
 from collections import deque
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -48,6 +50,40 @@ from opentau.utils.utils import get_safe_dtype
 
 def _preferred_dtype():
     return torch.float32 if torch.onnx.is_in_onnx_export() else torch.bfloat16
+
+
+_DEBUG_PRINTED_KEYS: set[str] = set()
+
+
+def _should_debug_pi05_once(key: str) -> bool:
+    if os.environ.get("OPENTAU_DEBUG_PI05_ACTION_STATS") not in {"1", "true", "TRUE", "yes", "YES"}:
+        return False
+    if os.environ.get("LOCAL_RANK", "0") != "0":
+        return False
+    if key in _DEBUG_PRINTED_KEYS:
+        return False
+    _DEBUG_PRINTED_KEYS.add(key)
+    return True
+
+
+def _debug_tensor_stats(name: str, tensor: Tensor) -> None:
+    with torch.no_grad():
+        data = tensor.detach().to(dtype=torch.float32)
+        finite = torch.isfinite(data)
+        if finite.any():
+            finite_data = data[finite]
+            msg = (
+                f"[OPENTAU_DEBUG_PI05_ACTION_STATS] {name}: "
+                f"shape={tuple(data.shape)} finite={finite.float().mean().item():.6f} "
+                f"mean={finite_data.mean().item():.6f} std={finite_data.std(unbiased=False).item():.6f} "
+                f"min={finite_data.min().item():.6f} max={finite_data.max().item():.6f}"
+            )
+        else:
+            msg = (
+                f"[OPENTAU_DEBUG_PI05_ACTION_STATS] {name}: "
+                f"shape={tuple(data.shape)} finite=0.000000"
+            )
+    builtins.print(msg, flush=True)
 
 
 def create_sinusoidal_pos_embedding(
@@ -228,6 +264,283 @@ def pad_discrete_tokens(tokens: list[list[int]], max_length: int) -> tuple[np.nd
             )
             discrete_action_tokens.append(np.pad(token, (0, max_length - len(token)), constant_values=0))
     return np.array(discrete_action_tokens), np.array(discrete_action_masks)
+
+
+def _combine_pi05_ce_losses(
+    config: PI05Config,
+    discrete_action_ce_loss: Tensor,
+    response_ce_loss: Tensor,
+) -> Tensor:
+    return config.fast_action_ce_weight * discrete_action_ce_loss + response_ce_loss
+
+
+def _labels_to_list(labels: Any, batch_size: int) -> list[Any] | None:
+    if labels is None:
+        return None
+    if isinstance(labels, Tensor):
+        labels = labels.detach().cpu()
+        if labels.ndim > 1 and labels.shape[-1] == 1:
+            labels = labels.squeeze(-1)
+        labels = labels.tolist()
+    elif isinstance(labels, np.ndarray):
+        labels = labels.tolist()
+    elif isinstance(labels, tuple):
+        labels = list(labels)
+    elif not isinstance(labels, list):
+        return None
+
+    if len(labels) != batch_size:
+        return None
+
+    out = []
+    for value in labels:
+        if isinstance(value, Tensor):
+            value = value.item() if value.numel() == 1 else tuple(value.detach().cpu().flatten().tolist())
+        elif isinstance(value, np.ndarray):
+            value = value.item() if value.size == 1 else tuple(value.flatten().tolist())
+        out.append(value)
+    return out
+
+
+def _valid_alignment_label(label: Any) -> bool:
+    return label is not None and label != ""
+
+
+def _compute_embedding_alignment_loss(
+    prefix_out: Tensor,
+    prefix_pad_masks: Tensor,
+    *,
+    source_labels: Any,
+    group_labels: Any,
+    config: PI05Config,
+) -> Tensor:
+    """Align mean-pooled VLM prefix embeddings across sources within each response group."""
+    zero = prefix_out.sum() * 0.0
+    if config.embedding_alignment_weight <= 0:
+        return zero
+
+    batch_size = prefix_out.shape[0]
+    sources = _labels_to_list(source_labels, batch_size)
+    if sources is None:
+        return zero
+
+    if config.embedding_alignment_same_response_only:
+        groups = _labels_to_list(group_labels, batch_size)
+        if groups is None:
+            return zero
+    else:
+        groups = ["__all__"] * batch_size
+
+    mask = prefix_pad_masks.to(dtype=prefix_out.dtype)
+    pooled = (prefix_out * mask[:, :, None]).sum(dim=1) / mask.sum(dim=1, keepdim=True).clamp_min(1)
+    pooled = F.normalize(pooled.to(dtype=torch.float32), dim=-1)
+
+    terms: list[Tensor] = []
+    for group in sorted({g for g in groups if _valid_alignment_label(g)}, key=str):
+        group_indices = [
+            idx
+            for idx, (src, grp) in enumerate(zip(sources, groups, strict=True))
+            if grp == group and _valid_alignment_label(src)
+        ]
+        source_values = sorted({sources[idx] for idx in group_indices}, key=str)
+        if len(source_values) < 2:
+            continue
+
+        centroids = []
+        for source in source_values:
+            idxs = [idx for idx in group_indices if sources[idx] == source]
+            source_centroid = pooled[idxs].mean(dim=0)
+            centroids.append(F.normalize(source_centroid, dim=0))
+
+        for i in range(len(centroids)):
+            for j in range(i + 1, len(centroids)):
+                cosine = torch.sum(centroids[i] * centroids[j]).clamp(-1.0, 1.0)
+                terms.append(1.0 - cosine)
+
+    if not terms:
+        return zero
+
+    return torch.stack(terms).mean() * config.embedding_alignment_weight
+
+
+def _apply_pi05_input_ablations(config: PI05Config, batch: dict[str, Tensor]) -> dict[str, Tensor]:
+    if not getattr(config, "zero_state_inputs", False) or "state" not in batch:
+        return batch
+
+    batch = dict(batch)
+    batch["state"] = torch.zeros_like(batch["state"])
+    return batch
+
+
+def _rotation_6d_to_matrix(rot6d: Tensor) -> Tensor:
+    a1, a2 = rot6d[..., :3], rot6d[..., 3:6]
+    b1 = F.normalize(a1, dim=-1)
+    b2 = a2 - (b1 * a2).sum(dim=-1, keepdim=True) * b1
+    b2 = F.normalize(b2, dim=-1)
+    b3 = torch.cross(b1, b2, dim=-1)
+    return torch.stack((b1, b2, b3), dim=-2)
+
+
+def _matrix_to_rotation_6d(matrix: Tensor) -> Tensor:
+    return matrix[..., :2, :].reshape(*matrix.shape[:-2], 6)
+
+
+def _apply_ee_delta_action_representation(config: PI05Config, batch: dict[str, Tensor]) -> dict[str, Tensor]:
+    if "actions" not in batch or "state" not in batch:
+        return batch
+    if not config.action_delta_pose_slices:
+        return batch
+
+    actions = batch["actions"]
+    state = batch.get("state_for_action_delta", batch["state"])
+    converted_actions = actions.clone()
+
+    for start, end in config.action_delta_pose_slices:
+        if end > actions.shape[-1] or end > state.shape[-1]:
+            raise ValueError(
+                f"action_delta_pose_slices entry {[start, end]} exceeds action/state dims "
+                f"{actions.shape[-1]}/{state.shape[-1]}"
+            )
+
+        state_xyz = state[..., start : start + 3]
+        state_rot6d = state[..., start + 3 : end]
+        action_xyz = actions[..., start : start + 3]
+        action_rot6d = actions[..., start + 3 : end]
+
+        state_rot = _rotation_6d_to_matrix(state_rot6d)
+        action_rot = _rotation_6d_to_matrix(action_rot6d)
+        delta_xyz = action_xyz - state_xyz.unsqueeze(-2)
+        delta_rot = state_rot.unsqueeze(-3).transpose(-1, -2) @ action_rot
+
+        converted_actions[..., start : start + 3] = delta_xyz
+        converted_actions[..., start + 3 : end] = _matrix_to_rotation_6d(delta_rot)
+
+    batch = dict(batch)
+    batch["actions"] = converted_actions
+    return batch
+
+
+def _invert_ee_delta_action_representation(config: PI05Config, batch: dict[str, Tensor], actions: Tensor) -> Tensor:
+    if "state" not in batch or not config.action_delta_pose_slices:
+        return actions
+
+    state = batch["state"]
+    absolute_actions = actions.clone()
+
+    for start, end in config.action_delta_pose_slices:
+        if end > actions.shape[-1] or end > state.shape[-1]:
+            raise ValueError(
+                f"action_delta_pose_slices entry {[start, end]} exceeds action/state dims "
+                f"{actions.shape[-1]}/{state.shape[-1]}"
+            )
+
+        state_xyz = state[..., start : start + 3]
+        state_rot6d = state[..., start + 3 : end]
+        delta_xyz = actions[..., start : start + 3]
+        delta_rot6d = actions[..., start + 3 : end]
+
+        state_rot = _rotation_6d_to_matrix(state_rot6d)
+        delta_rot = _rotation_6d_to_matrix(delta_rot6d)
+        action_xyz = state_xyz.unsqueeze(-2) + delta_xyz
+        action_rot = state_rot.unsqueeze(-3) @ delta_rot
+
+        absolute_actions[..., start : start + 3] = action_xyz
+        absolute_actions[..., start + 3 : end] = _matrix_to_rotation_6d(action_rot)
+
+    return absolute_actions
+
+
+def _apply_action_representation(config: PI05Config, batch: dict[str, Tensor]) -> dict[str, Tensor]:
+    action_representation = getattr(config, "action_representation", "absolute")
+    if action_representation == "absolute":
+        return batch
+    if action_representation == "ee_delta":
+        return _apply_ee_delta_action_representation(config, batch)
+    if "actions" not in batch or "state" not in batch:
+        return batch
+
+    actions = batch["actions"]
+    state = batch.get("state_for_action_delta", batch["state"])
+    dims = min(actions.shape[-1], state.shape[-1])
+    if dims == 0:
+        return batch
+
+    if config.action_delta_mask is None:
+        mask = torch.ones(dims, dtype=torch.bool, device=actions.device)
+    else:
+        if len(config.action_delta_mask) > dims:
+            raise ValueError(
+                f"action_delta_mask length {len(config.action_delta_mask)} exceeds shared state/action dim {dims}"
+            )
+        mask = torch.zeros(dims, dtype=torch.bool, device=actions.device)
+        mask[: len(config.action_delta_mask)] = torch.tensor(
+            config.action_delta_mask, dtype=torch.bool, device=actions.device
+        )
+
+    delta_base = torch.where(mask, state[..., :dims], torch.zeros_like(state[..., :dims]))
+    while delta_base.ndim < actions[..., :dims].ndim:
+        delta_base = delta_base.unsqueeze(-2)
+
+    converted_actions = actions.clone()
+    converted_actions[..., :dims] = actions[..., :dims] - delta_base
+
+    batch = dict(batch)
+    batch["actions"] = converted_actions
+    return batch
+
+
+def _invert_action_representation(config: PI05Config, batch: dict[str, Tensor], actions: Tensor) -> Tensor:
+    action_representation = getattr(config, "action_representation", "absolute")
+    if action_representation == "absolute":
+        return actions
+    if action_representation == "ee_delta":
+        return _invert_ee_delta_action_representation(config, batch, actions)
+    if "state" not in batch:
+        return actions
+
+    state = batch["state"]
+    dims = min(actions.shape[-1], state.shape[-1])
+    if dims == 0:
+        return actions
+
+    if config.action_delta_mask is None:
+        mask = torch.ones(dims, dtype=torch.bool, device=actions.device)
+    else:
+        if len(config.action_delta_mask) > dims:
+            raise ValueError(
+                f"action_delta_mask length {len(config.action_delta_mask)} exceeds shared state/action dim {dims}"
+            )
+        mask = torch.zeros(dims, dtype=torch.bool, device=actions.device)
+        mask[: len(config.action_delta_mask)] = torch.tensor(
+            config.action_delta_mask, dtype=torch.bool, device=actions.device
+        )
+
+    delta_base = torch.where(mask, state[..., :dims], torch.zeros_like(state[..., :dims]))
+    while delta_base.ndim < actions[..., :dims].ndim:
+        delta_base = delta_base.unsqueeze(-2)
+
+    absolute_actions = actions.clone()
+    absolute_actions[..., :dims] = actions[..., :dims] + delta_base
+    return absolute_actions
+
+
+def _maybe_constant_image(config: PI05Config, img: Tensor) -> Tensor:
+    if not getattr(config, "constant_image_inputs", False):
+        return img
+    return torch.full_like(img, 0.5)
+
+
+def _discrete_action_token_span(config: PI05Config, discrete_actions: Tensor | None) -> int:
+    if discrete_actions is None:
+        return 0
+    return config.discrete_action_indicator_max_length + config.discrete_action_max_length
+
+
+def _response_ce_output_slice(config: PI05Config, discrete_actions: Tensor | None) -> slice:
+    discrete_action_span = _discrete_action_token_span(config, discrete_actions)
+    start = -config.response_max_length - discrete_action_span
+    end = -discrete_action_span - 1 if discrete_action_span else -1
+    return slice(start, end)
 
 
 class PI05Policy(PreTrainedPolicy):
@@ -573,6 +886,7 @@ class PI05Policy(PreTrainedPolicy):
                 f"Delay must be None or between 0 and {self.config.max_delay}"
             )
 
+        raw_batch = batch
         batch = self.normalize_inputs(batch)
 
         images, img_masks = self.prepare_images(batch)
@@ -588,6 +902,14 @@ class PI05Policy(PreTrainedPolicy):
             actions_shape = (bsize, self.config.chunk_size, self.config.max_action_dim)
             action_prefix = torch.zeros(actions_shape, dtype=lang_tokens.dtype, device=lang_tokens.device)
         else:
+            if self.config.action_representation == "delta":
+                action_prefix = _apply_action_representation(
+                    self.config,
+                    {
+                        "actions": action_prefix,
+                        "state": raw_batch["state"],
+                    },
+                )["actions"]
             # normalize action_prefix and pad chunk dimension to config.chunk_size
             action_prefix = self.normalize_targets({"actions": action_prefix})["actions"]
             action_prefix = F.pad(  # noop if chunk_size is already the same as action_prefix.shape[1]
@@ -613,6 +935,7 @@ class PI05Policy(PreTrainedPolicy):
         actions = actions[:, :, :original_action_dim]
 
         actions = self.unnormalize_outputs({"actions": actions})["actions"]
+        actions = _invert_action_representation(self.config, raw_batch, actions)
 
         return actions
 
@@ -629,9 +952,23 @@ class PI05Policy(PreTrainedPolicy):
         Returns:
             A dictionary containing the loss components ("MSE" and "CE").
         """
+        batch = _apply_action_representation(self.config, batch)
         batch = self.normalize_inputs(batch)
-        batch["discrete_actions"] = self.normalize_discrete_actions(dict(batch))["actions"]
+        batch = _apply_pi05_input_ablations(self.config, batch)
+        if self.config.include_discrete_actions_in_prefix:
+            batch["discrete_actions"] = self.normalize_discrete_actions(dict(batch))["actions"]
         batch = self.normalize_targets(batch)
+
+        if _should_debug_pi05_once("policy_forward_actions"):
+            _debug_tensor_stats("policy.normalized_actions", batch["actions"])
+            if "action_is_pad" in batch:
+                action_is_pad = batch["action_is_pad"].detach().to(dtype=torch.float32)
+                builtins.print(
+                    "[OPENTAU_DEBUG_PI05_ACTION_STATS] "
+                    f"policy.action_is_pad true_ratio={action_is_pad.mean().item():.6f} "
+                    f"shape={tuple(action_is_pad.shape)}",
+                    flush=True,
+                )
 
         images, img_masks = self.prepare_images(
             batch
@@ -644,9 +981,12 @@ class PI05Policy(PreTrainedPolicy):
             batch
         )  # in response_masks we have True for real tokens and False for padded tokens
         # discrete actions are to predict actions using autoregressive technique and not flow matching. It will attend to image, language and response inputs.
-        discrete_actions, discrete_action_masks = self.prepare_discrete_actions(
-            batch
-        )  # in discrete_action_masks we have True for real tokens and False for padded tokens
+        if self.config.include_discrete_actions_in_prefix:
+            discrete_actions, discrete_action_masks = self.prepare_discrete_actions(
+                batch
+            )  # in discrete_action_masks we have True for real tokens and False for padded tokens
+        else:
+            discrete_actions, discrete_action_masks = None, None
         actions = batch["actions"]
         actions_is_pad = batch.get(
             "action_is_pad"
@@ -667,12 +1007,15 @@ class PI05Policy(PreTrainedPolicy):
             discrete_actions,
             discrete_action_masks,
             state=state,
+            alignment_source_labels=batch.get(self.config.embedding_alignment_source_key),
+            alignment_group_labels=batch.get("response"),
         )
 
         mse_loss = losses["MSE"]
         ce_loss = losses["CE"]
+        align_loss = losses["ALIGN"]
 
-        return {"MSE": mse_loss, "CE": ce_loss}
+        return {"MSE": mse_loss, "CE": ce_loss, "ALIGN": align_loss}
 
     def prepare_state(self, batch: dict[str, Tensor]) -> Tensor:
         """Prepares the continuous state tensor, padding or truncating to max_state_dim.
@@ -791,6 +1134,8 @@ class PI05Policy(PreTrainedPolicy):
 
             if self.config.resize_imgs_with_padding is not None:
                 img = resize_with_pad(img, *self.config.resize_imgs_with_padding, pad_value=0)
+
+            img = _maybe_constant_image(self.config, img)
 
             # Normalize from range [0,1] to [-1,1] as expected by siglip
             img = img * 2.0 - 1.0
@@ -1226,6 +1571,8 @@ class PI05FlowMatching(nn.Module):
         discrete_actions: Tensor | None = None,
         discrete_action_masks: Tensor | None = None,
         state: Tensor | None = None,
+        alignment_source_labels: Any = None,
+        alignment_group_labels: Any = None,
     ) -> dict[str, Tensor]:
         """Do a full training forward pass and compute the loss.
 
@@ -1243,6 +1590,8 @@ class PI05FlowMatching(nn.Module):
             discrete_actions: Optional discrete action tensor.
             discrete_action_masks: Optional discrete action mask tensor.
             state: Optional continuous state tensor of shape (batch_size, max_state_dim).
+            alignment_source_labels: Optional batch labels identifying domains/sources for alignment.
+            alignment_group_labels: Optional batch labels, usually response text, used to align within groups.
             indicator_tokens: Optional indicator token tensor.
             indicator_masks: Optional indicator mask tensor.
 
@@ -1266,11 +1615,8 @@ class PI05FlowMatching(nn.Module):
         vlm_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 
         # avoids using discrete action for predicting continuous flow matching action
-        num_cross_att_tokens = (
-            prefix_embs.shape[1]
-            - self.config.discrete_action_indicator_max_length
-            - self.config.discrete_action_max_length
-        )
+        discrete_action_span = _discrete_action_token_span(self.config, discrete_actions)
+        num_cross_att_tokens = prefix_embs.shape[1] - discrete_action_span
 
         (prefix_out, _), past_key_values = self.paligemma_with_expert.forward(
             attention_mask=vlm_2d_attention_mask,
@@ -1313,13 +1659,11 @@ class PI05FlowMatching(nn.Module):
             cross_att_pad_masks=prefix_pad_masks[:, :num_cross_att_tokens],
         )
         # We should skip the discrete action tokens as well as the discrete action indicator tokens when numbering the position ids for the action expert
-        prefix_offsets = torch.sum(
-            prefix_pad_masks[
-                :,
-                : -self.config.discrete_action_indicator_max_length - self.config.discrete_action_max_length,
-            ],
-            dim=-1,
-        )[:, None]  # action expert position ids start after prefix
+        if discrete_action_span:
+            prefix_offsets = torch.sum(prefix_pad_masks[:, :-discrete_action_span], dim=-1)[:, None]
+        else:
+            prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]
+        # action expert position ids start after prefix
         action_expert_position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
 
         # stop gradient to avoid backpropagating from action expert to VLM
@@ -1342,6 +1686,12 @@ class PI05FlowMatching(nn.Module):
         # Original openpi code, upcast attention output
         v_t = self.action_out_proj(suffix_out)
         v_t = v_t.to(dtype=torch.float32)
+
+        if _should_debug_pi05_once("model_flow_tensors"):
+            _debug_tensor_stats("model.normalized_actions", actions)
+            _debug_tensor_stats("model.noise", noise)
+            _debug_tensor_stats("model.u_t_target", u_t)
+            _debug_tensor_stats("model.v_t_prediction", v_t)
 
         mse_loss = F.mse_loss(u_t, v_t, reduction="none")
 
@@ -1367,42 +1717,39 @@ class PI05FlowMatching(nn.Module):
         mse_loss = mse_loss.sum() / (postfix_mask_expanded.sum() + 1e-8)
 
         # compute cross entropy loss for discrete actions
-        batch_size, seq_len = discrete_actions.shape
-        discrete_token_start = -self.config.discrete_action_max_length
-        # The last token of response will predict the first token of discrete actions , so we need to slice from discrete_token_start -1.
-        # The predicted last token of discrete action is useless, so no need to include for loss calculation.
-        discrete_action_slice_object = slice(discrete_token_start - 1, -1)
-        discrete_action_out = prefix_out[:, discrete_action_slice_object]
-        logits = self.paligemma_with_expert.da_head(discrete_action_out)
+        if discrete_actions is not None:
+            batch_size, seq_len = discrete_actions.shape
+            discrete_token_start = -self.config.discrete_action_max_length
+            # The last token of response will predict the first token of discrete actions , so we need to slice from discrete_token_start -1.
+            # The predicted last token of discrete action is useless, so no need to include for loss calculation.
+            discrete_action_slice_object = slice(discrete_token_start - 1, -1)
+            discrete_action_out = prefix_out[:, discrete_action_slice_object]
+            logits = self.paligemma_with_expert.da_head(discrete_action_out)
 
-        logits = logits.to(dtype=torch.float32)  # upcast to float32 for loss calculation
-        logits = rearrange(logits, "b s d -> (b s) d")
-        labels = rearrange(discrete_actions, "b s -> (b s)")
-        discrete_action_ce_loss = F.cross_entropy(logits, labels, reduction="none")
+            logits = logits.to(dtype=torch.float32)  # upcast to float32 for loss calculation
+            logits = rearrange(logits, "b s d -> (b s) d")
+            labels = rearrange(discrete_actions, "b s -> (b s)")
+            discrete_action_ce_loss = F.cross_entropy(logits, labels, reduction="none")
 
-        discrete_action_ce_loss = rearrange(discrete_action_ce_loss, "(b s) -> b s", b=batch_size, s=seq_len)
+            discrete_action_ce_loss = rearrange(
+                discrete_action_ce_loss, "(b s) -> b s", b=batch_size, s=seq_len
+            )
 
-        # remove pad tokens
-        discrete_action_is_pad = ~discrete_action_masks  # convert into format where value for pad is True
-        discrete_action_ce_loss = discrete_action_ce_loss * ~discrete_action_is_pad
+            # remove pad tokens
+            discrete_action_is_pad = ~discrete_action_masks  # convert into format where value for pad is True
+            discrete_action_ce_loss = discrete_action_ce_loss * ~discrete_action_is_pad
 
-        # compute mean
-        discrete_action_ce_loss = discrete_action_ce_loss.mean()
+            # compute mean
+            discrete_action_ce_loss = discrete_action_ce_loss.mean()
+        else:
+            discrete_action_ce_loss = torch.tensor(0.0, device=mse_loss.device)
 
         # compute cross entropy loss for response language only when pedict_response is set to true
         if self.config.predict_response:
             batch_size, seq_len = response_tokens.shape
-            response_token_start = (
-                -self.config.response_max_length
-                - self.config.discrete_action_max_length
-                - self.config.discrete_action_indicator_max_length
-            )
             # The last token of language will predict <BOS> token of response, so no need to include for loss calculation. Hence slice starts from -self.config.discrete_action_max_length - self.config.response_max_length.
             # The last token of response predicts first token  of discrete actions, so no need to include for loss calculation. Hence slice ends at -self.config.discrete_action_max_length - 1.
-            response_token_end = (
-                -self.config.discrete_action_max_length - self.config.discrete_action_indicator_max_length - 1
-            )
-            response_slice_object = slice(response_token_start, response_token_end)
+            response_slice_object = _response_ce_output_slice(self.config, discrete_actions)
             response_out = prefix_out[
                 :,
                 response_slice_object,
@@ -1429,7 +1776,15 @@ class PI05FlowMatching(nn.Module):
         else:
             response_ce_loss = torch.tensor(0.0, device=mse_loss.device)
 
-        return {"MSE": mse_loss, "CE": discrete_action_ce_loss + response_ce_loss}
+        ce_loss = _combine_pi05_ce_losses(self.config, discrete_action_ce_loss, response_ce_loss)
+        align_loss = _compute_embedding_alignment_loss(
+            prefix_out,
+            prefix_pad_masks,
+            source_labels=alignment_source_labels,
+            group_labels=alignment_group_labels,
+            config=self.config,
+        )
+        return {"MSE": mse_loss, "CE": ce_loss, "ALIGN": align_loss}
 
     def sample_actions(
         self,

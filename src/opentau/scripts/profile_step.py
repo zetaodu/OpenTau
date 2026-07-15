@@ -89,6 +89,17 @@ def _sync():
         torch.cuda.synchronize()
 
 
+def _weighted_loss_sum(losses: dict[str, torch.Tensor], loss_weighting: dict[str, float]) -> torch.Tensor:
+    tensor_losses = {name: value for name, value in losses.items() if isinstance(value, torch.Tensor)}
+    first = next(iter(tensor_losses.values()))
+    total = first * 0.0
+    for name, value in tensor_losses.items():
+        weight = float(loss_weighting.get(name, 0.0))
+        if weight != 0.0:
+            total = total + weight * value
+    return total
+
+
 def _fmt_ms(seconds_list):
     if not seconds_list:
         return "n/a"
@@ -332,7 +343,7 @@ def profile(cfg: TrainPipelineConfig):
 
         # Phase 2: forward (mirror update_policy lines 74-77)
         losses = policy.forward(batch)
-        loss = cfg.loss_weighting["MSE"] * losses["MSE"] + cfg.loss_weighting["CE"] * losses["CE"]
+        loss = _weighted_loss_sum(losses, cfg.loss_weighting)
         _sync()
         t2 = time.perf_counter()
 
@@ -380,6 +391,7 @@ def profile(cfg: TrainPipelineConfig):
         _ = accelerator.gather_for_metrics(loss).mean().item()
         _ = accelerator.gather_for_metrics(losses["MSE"]).to(dtype=torch.float32).mean().item()
         _ = accelerator.gather_for_metrics(losses["CE"]).to(dtype=torch.float32).mean().item()
+        _ = accelerator.gather_for_metrics(losses.get("ALIGN", zero)).to(dtype=torch.float32).mean().item()
         _ = accelerator.gather_for_metrics(losses.get("L1", zero)).to(dtype=torch.float32).mean().item()
         _ = accelerator.gather_for_metrics(losses.get("Accuracy", zero)).to(dtype=torch.float32).mean().item()
         _sync()

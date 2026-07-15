@@ -61,6 +61,34 @@ from opentau.utils.utils import (
 )
 
 
+def _weighted_loss_sum(losses: dict[str, torch.Tensor], loss_weighting: dict[str, float]) -> torch.Tensor:
+    """Combine arbitrary tensor losses using configured weights."""
+    tensor_losses = {name: value for name, value in losses.items() if isinstance(value, torch.Tensor)}
+    if not tensor_losses:
+        raise ValueError("Expected at least one tensor loss to combine.")
+
+    first = next(iter(tensor_losses.values()))
+    total = first * 0.0
+    for name, value in tensor_losses.items():
+        weight = float(loss_weighting.get(name, 0.0))
+        if weight != 0.0:
+            total = total + weight * value
+    return total
+
+
+def _detach_loss_snapshot(losses: dict[str, torch.Tensor], total_loss: torch.Tensor) -> dict[str, torch.Tensor]:
+    """Snapshot loss tensors before backward/optimizer state mutation.
+
+    DeepSpeed/ZeRO can leave graph-attached tensors in a bad state for later metric gathering.
+    Metrics only need values, so detach and clone them before backward.
+    """
+    snapshot = {
+        name: value.detach().clone() for name, value in losses.items() if isinstance(value, torch.Tensor)
+    }
+    snapshot["loss"] = total_loss.detach().clone()
+    return snapshot
+
+
 def update_policy(
     train_config: TrainPipelineConfig,
     train_metrics: MetricsTracker,
@@ -73,9 +101,8 @@ def update_policy(
 ) -> tuple[MetricsTracker, dict]:
     policy.train()
     losses = policy.forward(batch)
-    loss = (
-        train_config.loss_weighting["MSE"] * losses["MSE"] + train_config.loss_weighting["CE"] * losses["CE"]
-    )
+    loss = _weighted_loss_sum(losses, train_config.loss_weighting)
+    loss_snapshot = _detach_loss_snapshot(losses, loss)
 
     accelerator.backward(loss)
     accelerator.unscale_gradients(optimizer=optimizer)
@@ -107,14 +134,17 @@ def update_policy(
     # This calls `torch.distributed.all_gather_into_tensor` under the hood, which is not so efficient.
     # We don't actually want to broadcast the gathered tensors to all processes, but only to the main process.
     # Nonetheless, we still do this for correctness, safety, and simplicity.
-    _first_loss_tensor = next(lt for lt in losses.values() if isinstance(lt, torch.Tensor))
+    _first_loss_tensor = next(lt for lt in loss_snapshot.values() if isinstance(lt, torch.Tensor))
     zero = torch.tensor(0.0, device=_first_loss_tensor.device, dtype=_first_loss_tensor.dtype)
-    loss = accelerator.gather_for_metrics(loss).mean().item()
-    mse_loss = accelerator.gather_for_metrics(losses["MSE"]).to(dtype=torch.float32).mean().item()
-    ce_loss = accelerator.gather_for_metrics(losses["CE"]).to(dtype=torch.float32).mean().item()
-    l1_loss = accelerator.gather_for_metrics(losses.get("L1", zero)).to(dtype=torch.float32).mean().item()
+    loss = accelerator.gather_for_metrics(loss_snapshot["loss"]).mean().item()
+    mse_loss = accelerator.gather_for_metrics(loss_snapshot["MSE"]).to(dtype=torch.float32).mean().item()
+    ce_loss = accelerator.gather_for_metrics(loss_snapshot["CE"]).to(dtype=torch.float32).mean().item()
+    align_loss = (
+        accelerator.gather_for_metrics(loss_snapshot.get("ALIGN", zero)).to(dtype=torch.float32).mean().item()
+    )
+    l1_loss = accelerator.gather_for_metrics(loss_snapshot.get("L1", zero)).to(dtype=torch.float32).mean().item()
     accuracy = (
-        accelerator.gather_for_metrics(losses.get("Accuracy", zero)).to(dtype=torch.float32).mean().item()
+        accelerator.gather_for_metrics(loss_snapshot.get("Accuracy", zero)).to(dtype=torch.float32).mean().item()
     )
     # This actually calls `.update` method of the `AverageMeter` class. This operation is not idempotent.
     # See MetricsTracker.__setattr__ for more details.
@@ -124,6 +154,7 @@ def update_policy(
         train_metrics.loss = loss
         train_metrics.mse_loss = mse_loss
         train_metrics.ce_loss = ce_loss
+        train_metrics.align_loss = align_loss
         train_metrics.l1_loss = l1_loss
         train_metrics.accuracy = accuracy
         train_metrics.lr = optimizer.param_groups[0]["lr"]
@@ -131,7 +162,7 @@ def update_policy(
     return train_metrics
 
 
-_VAL_METRIC_KEYS: tuple[str, ...] = ("loss", "mse_loss", "ce_loss", "l1_loss", "accuracy")
+_VAL_METRIC_KEYS: tuple[str, ...] = ("loss", "mse_loss", "ce_loss", "align_loss", "l1_loss", "accuracy")
 
 
 def _mixture_weighted_aggregate(
@@ -338,6 +369,27 @@ def train(cfg: TrainPipelineConfig):
     # compute). The optimizer state is kept in fp32 separately: DeepSpeed
     # ZeRO does this through ``BF16_Optimizer``; under DDP/FSDP/single we
     # mirror that with ``MasterWeightOptimizer`` (see issue #181).
+    # === 验证 normalize buffer 是否来自 dataset_stats ===
+
+    if accelerator.is_main_process:
+        print("\n" + "="*80)
+        print("VERIFY normalize buffers")
+        print("="*80)
+
+        sd = policy.state_dict()
+        for k in sorted(sd.keys()):
+            if "normalize" in k and "action" in k:
+                v = sd[k].flatten()
+                print(f"  {k}  shape={tuple(sd[k].shape)}  first10={v[:10].tolist()}")
+
+        ds_a = train_dataset.meta.stats["actions"]
+        print(f"\n  dataset actions.std  first10 = {ds_a['std'][:10].tolist()}")
+        print(f"  dataset actions.mean first10 = {ds_a['mean'][:10].tolist()}")
+        print(f"  dataset actions.min  first10 = {ds_a['min'][:10].tolist()}")
+        print(f"  dataset actions.max  first10 = {ds_a['max'][:10].tolist()}")
+        print("="*80 + "\n")
+    # === END VERIFY ===
+
     policy.to(torch.bfloat16)
     logging.info("Creating optimizer and scheduler")
     optimizer, lr_scheduler = make_optimizer_and_scheduler(cfg, policy)
@@ -427,6 +479,7 @@ def train(cfg: TrainPipelineConfig):
         "loss": AverageMeter("total_loss", ":.3f"),# 主进程上更新（具体在 update_policy 里写进去）。
         "mse_loss": AverageMeter("mse_loss", ":.3f"),
         "ce_loss": AverageMeter("ce_loss", ":.3f"),
+        "align_loss": AverageMeter("align_loss", ":.3f"),
         "l1_loss": AverageMeter("l1_loss", ":.3f"),
         "accuracy": AverageMeter("accuracy", ":.3f"),
         "lr": AverageMeter("lr", ":0.1e"),
@@ -475,6 +528,7 @@ def train(cfg: TrainPipelineConfig):
             accelerator.log({"Training/Loss": log_dict["loss"]}, step=step)
             accelerator.log({"Training/MSE Loss": log_dict["mse_loss"]}, step=step)
             accelerator.log({"Training/CE Loss": log_dict["ce_loss"]}, step=step)
+            accelerator.log({"Training/ALIGN Loss": log_dict["align_loss"]}, step=step)
             accelerator.log({"Training/L1 Loss": log_dict["l1_loss"]}, step=step)
             accelerator.log({"Training/Accuracy": log_dict["accuracy"]}, step=step)
             accelerator.log({"Training/Learning Rate": log_dict["lr"]}, step=step)
@@ -511,6 +565,7 @@ def train(cfg: TrainPipelineConfig):
                         "loss": AverageMeter("val_total_loss", ":.3f"),
                         "mse_loss": AverageMeter("val_mse_loss", ":.3f"),
                         "ce_loss": AverageMeter("val_ce_loss", ":.3f"),
+                        "align_loss": AverageMeter("val_align_loss", ":.3f"),
                         "l1_loss": AverageMeter("val_l1_loss", ":.3f"),
                         "accuracy": AverageMeter("val_accuracy", ":.3f"),
                     },
@@ -528,10 +583,7 @@ def train(cfg: TrainPipelineConfig):
                     ds_tracker = per_dataset_trackers[ds_name]
                     for batch in ds_loader:
                         losses = policy.forward(batch)
-                        loss = (
-                            cfg.loss_weighting["MSE"] * losses["MSE"]
-                            + cfg.loss_weighting["CE"] * losses["CE"]
-                        )
+                        loss = _weighted_loss_sum(losses, cfg.loss_weighting)
 
                         # Gather and average metrics across processes
                         _first_loss_tensor = next(
@@ -551,6 +603,12 @@ def train(cfg: TrainPipelineConfig):
                         ce_loss = (
                             accelerator.gather_for_metrics(losses["CE"]).to(dtype=torch.float32).mean().item()
                         )
+                        align_loss = (
+                            accelerator.gather_for_metrics(losses.get("ALIGN", zero))
+                            .to(dtype=torch.float32)
+                            .mean()
+                            .item()
+                        )
                         l1_loss = (
                             accelerator.gather_for_metrics(losses.get("L1", zero))
                             .to(dtype=torch.float32)
@@ -568,6 +626,7 @@ def train(cfg: TrainPipelineConfig):
                             ds_tracker.loss = loss
                             ds_tracker.mse_loss = mse_loss
                             ds_tracker.ce_loss = ce_loss
+                            ds_tracker.align_loss = align_loss
                             ds_tracker.l1_loss = l1_loss
                             ds_tracker.accuracy = accuracy
 
@@ -578,6 +637,7 @@ def train(cfg: TrainPipelineConfig):
                     accelerator.log({f"Validation/{ds_name}/Loss": ds_dict["loss"]}, step=step)
                     accelerator.log({f"Validation/{ds_name}/MSE Loss": ds_dict["mse_loss"]}, step=step)
                     accelerator.log({f"Validation/{ds_name}/CE Loss": ds_dict["ce_loss"]}, step=step)
+                    accelerator.log({f"Validation/{ds_name}/ALIGN Loss": ds_dict["align_loss"]}, step=step)
                     accelerator.log({f"Validation/{ds_name}/L1 Loss": ds_dict["l1_loss"]}, step=step)
                     accelerator.log({f"Validation/{ds_name}/Accuracy": ds_dict["accuracy"]}, step=step)
 
@@ -592,6 +652,7 @@ def train(cfg: TrainPipelineConfig):
                 accelerator.log({"Validation/Loss": agg["loss"]}, step=step)
                 accelerator.log({"Validation/MSE Loss": agg["mse_loss"]}, step=step)
                 accelerator.log({"Validation/CE Loss": agg["ce_loss"]}, step=step)
+                accelerator.log({"Validation/ALIGN Loss": agg["align_loss"]}, step=step)
                 accelerator.log({"Validation/L1 Loss": agg["l1_loss"]}, step=step)
                 accelerator.log({"Validation/Accuracy": agg["accuracy"]}, step=step)
 

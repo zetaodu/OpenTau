@@ -195,6 +195,7 @@ def make_dataset(
             video_backend=cfg.video_backend,
             image_resample_strategy=train_cfg.dataset_mixture.image_resample_strategy,
             vector_resample_strategy=train_cfg.dataset_mixture.vector_resample_strategy,
+            sample_start_mask_key=cfg.sample_start_mask_key,
             return_advantage_input=return_advantage_input,
         )
     else:

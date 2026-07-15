@@ -1,0 +1,183 @@
+{
+  "dataset_mixture": {
+    "datasets": [
+      {
+        "repo_id": "duzetao/ph2d_20dim_v21_video",
+        "root": "/data/ph2d/duzetao/ph2d_20dim_v21_pick_cube_manual_subtask_response_ee_delta_action_stats",
+        "episodes": [
+          419,
+          420,
+          421,
+          422,
+          423,
+          424,
+          425,
+          426,
+          427,
+          428
+        ],
+        "data_features_name_mapping": {
+          "camera0": "observation.images.left",
+          "state": "observation.state",
+          "actions": "action",
+          "prompt": "task",
+          "response": "subtask_response"
+        }
+      },
+      {
+        "repo_id": "duzetao/ph2d_20dim_v21_video",
+        "root": "/data/ph2d/duzetao/ph2d_20dim_v21_pick_cube_manual_subtask_response_ee_delta_action_stats",
+        "episodes": [
+          1445,
+          1446,
+          1447,
+          1448,
+          1449,
+          1450,
+          1451,
+          1452,
+          1453,
+          1454
+        ],
+        "data_features_name_mapping": {
+          "camera0": "observation.images.left",
+          "state": "observation.state",
+          "actions": "action",
+          "prompt": "task",
+          "response": "subtask_response"
+        }
+      }
+    ],
+    "weights": [
+      0.5,
+      0.5
+    ],
+    "action_freq": 30.0,
+    "image_resample_strategy": "nearest",
+    "vector_resample_strategy": "nearest",
+    "val_split_ratio": 0.0,
+    "history_state_drop_prob": 0.0,
+    "response_drop_prob": 0.0,
+    "metadata_drop_all_prob": 0.0,
+    "metadata_drop_each_prob": 0.0
+  },
+  "policy": {
+    "type": "pi05",
+    "pretrained_path": "/data/TensorAuto_pi05_base",
+    "n_obs_steps": 1,
+    "normalization_mapping": {
+      "VISUAL": "IDENTITY",
+      "STATE": "MIN_MAX",
+      "ACTION": "MEAN_STD"
+    },
+    "chunk_size": 50,
+    "predict_response": true,
+    "n_action_steps": 50,
+    "max_state_dim": 32,
+    "max_action_dim": 32,
+    "proj_width": 1024,
+    "num_steps": 10,
+    "attention_implementation": "eager",
+    "freeze_vision_encoder": false,
+    "train_expert_only": false,
+    "prompt_max_length": 256,
+    "discrete_action_max_length": 128,
+    "max_delay": 0,
+    "optimizer_lr": 2.5e-05,
+    "optimizer_betas": [
+      0.9,
+      0.95
+    ],
+    "optimizer_eps": "1e-08",
+    "optimizer_weight_decay": "1e-10",
+    "scheduler_warmup_steps": 1000,
+    "scheduler_decay_steps": 2000,
+    "scheduler_decay_lr": 2.5e-06,
+    "action_representation": "ee_delta",
+    "action_delta_pose_slices": [
+      [
+        0,
+        9
+      ],
+      [
+        10,
+        19
+      ]
+    ],
+    "fast_action_ce_weight": 0.0,
+    "include_discrete_actions_in_prefix": false,
+    "embedding_alignment_weight": 0.05,
+    "embedding_alignment_source_key": "dataset_index",
+    "embedding_alignment_same_response_only": true
+  },
+  "resume": false,
+  "seed": 1000,
+  "resolution": [
+    224,
+    224
+  ],
+  "num_cams": 2,
+  "max_state_dim": 32,
+  "max_action_dim": 32,
+  "action_chunk": 50,
+  "loss_weighting": {
+    "MSE": 0,
+    "CE": 1,
+    "ALIGN": 1
+  },
+  "num_workers": 8,
+  "batch_size": 8,
+  "gradient_accumulation_steps": 1,
+  "dataloader_batch_size": 8,
+  "prefetch_factor": 4,
+  "steps": 2000,
+  "log_freq": 50,
+  "save_checkpoint": true,
+  "save_freq": 500,
+  "val_freq": 0,
+  "use_policy_training_preset": false,
+  "trace_nans": false,
+  "optimizer": {
+    "type": "adamw",
+    "lr": 2.5e-05,
+    "weight_decay": "1e-10",
+    "grad_clip_norm": 10.0,
+    "betas": [
+      0.9,
+      0.95
+    ],
+    "eps": "1e-08"
+  },
+  "scheduler": {
+    "type": "cosine_decay_with_warmup",
+    "num_warmup_steps": 1000,
+    "num_decay_steps": 2000,
+    "peak_lr": 2.5e-05,
+    "decay_lr": 2.5e-06
+  },
+  "wandb": {
+    "enable": true,
+    "entity": "duzetao0-shanghaitech",
+    "project": "pi05",
+    "run_id": null,
+    "name": "pi05_ph2d_pick_cube_manual_subtask_20ep_response_align",
+    "notes": "PH2D pick-cube 20-episode manual-subtask response-only ablation with an auxiliary response-matched source embedding alignment loss; MSE action loss disabled, FAST action CE disabled, and discrete action prefix disabled.",
+    "tags": [
+      "ph2d",
+      "pick_cube",
+      "manual_subtask",
+      "h2r",
+      "20ep",
+      "response_only",
+      "embedding_align",
+      "no_action_loss"
+    ],
+    "group": null,
+    "job_type": null,
+    "mode": null,
+    "allow_resume": true,
+    "disable_artifact": false
+  },
+  "last_checkpoint_only": false,
+  "job_name": "pi05_ph2d_pick_cube_manual_subtask_20ep_response_align"
+}

@@ -399,7 +399,11 @@ class LeRobotDatasetMetadata(DatasetMetadata):
             Path to the parquet file for the episode.
         """
         ep_chunk = self.get_episode_chunk(ep_index)
-        fpath = self.data_path.format(episode_chunk=ep_chunk, episode_index=ep_index)
+        fpath = self.data_path.format(
+            episode_chunk=ep_chunk,
+            chunk_index=ep_chunk,
+            episode_index=ep_index,
+        )
         return Path(fpath)
 
     def get_video_file_path(self, ep_index: int, vid_key: str) -> Path:
@@ -414,7 +418,12 @@ class LeRobotDatasetMetadata(DatasetMetadata):
         """
         ep_chunk = self.get_episode_chunk(ep_index)
         assert self.video_path is not None
-        fpath = self.video_path.format(episode_chunk=ep_chunk, video_key=vid_key, episode_index=ep_index)
+        fpath = self.video_path.format(
+            episode_chunk=ep_chunk,
+            chunk_index=ep_chunk,
+            video_key=vid_key,
+            episode_index=ep_index,
+        )
         return Path(fpath)
 
     def get_episode_chunk(self, ep_index: int) -> int:
@@ -807,6 +816,8 @@ class BaseDataset(torch.utils.data.Dataset):
         # pad state and action vectors
         standard_item["state"] = self.pad_vector(standard_item["state"], self.max_state_dim)
         standard_item["actions"] = self.pad_vector(standard_item["actions"], self.max_action_dim)
+        if getattr(self.cfg.policy, "action_representation", "absolute") in {"delta", "ee_delta"}:
+            standard_item["state_for_action_delta"] = standard_item["state"].clone()
 
         standard_item["img_is_pad"] = torch.tensor(img_is_pad, dtype=torch.bool)
         standard_item["action_is_pad"] = item[name_map["actions"] + "_is_pad"]
@@ -1078,6 +1089,7 @@ class LeRobotDataset(BaseDataset):
         video_backend: str | None = None,
         image_resample_strategy: str = "nearest",
         vector_resample_strategy: str = "nearest",
+        sample_start_mask_key: str | None = None,
         standardize: bool = True,
         return_advantage_input: bool = False,
     ):
@@ -1201,6 +1213,9 @@ class LeRobotDataset(BaseDataset):
                 If 'linear', it will use linear interpolation between two immediate timestamps.
                 If 'nearest', it will use nearest neighbor interpolation.
                 Defaults to 'nearest'.
+            sample_start_mask_key (str | None, optional): Optional boolean dataset column used to restrict
+                which rows can be sampled as the start of a training item. Delta-timestamp queries still use
+                the full episode rows, so action chunks can include rows where the mask is false.
             standardize (bool, Optional): Flag to enable standardization in `__getitem__`. Defaults to True.
             return_advantage_input (bool, Optional): Flag to return advantage inputs ("success", "episode_end_idx", "current_idx", "last_step", "episode_index", "timestamp", ). Defaults to False. Ignored if standardize is False.
         """
@@ -1230,6 +1245,8 @@ class LeRobotDataset(BaseDataset):
             )
         self.image_resample_strategy = image_resample_strategy
         self.vector_resample_strategy = vector_resample_strategy
+        self.sample_start_mask_key = sample_start_mask_key
+        self.sample_start_indices: np.ndarray | None = None
 
         self.standardize = standardize
         if return_advantage_input and not standardize:
@@ -1322,6 +1339,7 @@ class LeRobotDataset(BaseDataset):
             self.hf_dataset = self.load_hf_dataset()
 
         self.episode_data_index, self.epi2idx = get_episode_data_index(self.meta.episodes, self.episodes)
+        self.sample_start_indices = self._resolve_sample_start_indices(sample_start_mask_key)
 
         # Check timestamps
         # If transform is set, with_transform will decode all columns of a row before returning the desired column(s).
@@ -1518,6 +1536,8 @@ class LeRobotDataset(BaseDataset):
     @property
     def num_frames(self) -> int:
         """Number of frames in selected episodes."""
+        if self.sample_start_indices is not None:
+            return len(self.sample_start_indices)
         return len(self.hf_dataset) if self.hf_dataset is not None else self.meta.total_frames
 
     @property
@@ -1536,6 +1556,43 @@ class LeRobotDataset(BaseDataset):
             return self.hf_dataset.features
         else:
             return get_hf_features_from_features(self.features)
+
+    def _resolve_sample_start_indices(self, sample_start_mask_key: str | None) -> np.ndarray | None:
+        """Return raw row indices that may be used as item start frames.
+
+        The returned indices are in the full HuggingFace dataset coordinate system.
+        They only filter the public dataset index; temporal queries still operate on
+        full episodes, which keeps action chunks and observation history intact.
+        """
+        if sample_start_mask_key is None:
+            return None
+        if sample_start_mask_key not in self.hf_dataset.column_names:
+            raise KeyError(
+                f"sample_start_mask_key={sample_start_mask_key!r} is not present in dataset columns: "
+                f"{self.hf_dataset.column_names}"
+            )
+
+        no_transform_ds = self.hf_dataset.with_transform(None).with_format("numpy")
+        mask = np.asarray(no_transform_ds[sample_start_mask_key])
+        if mask.ndim > 1:
+            mask = np.squeeze(mask)
+        if mask.ndim != 1:
+            raise ValueError(
+                f"sample_start_mask_key={sample_start_mask_key!r} must be a scalar boolean column per row; "
+                f"got shape {mask.shape}."
+            )
+        if not np.issubdtype(mask.dtype, np.bool_):
+            unique_values = set(np.unique(mask).tolist())
+            if not unique_values.issubset({0, 1}):
+                raise ValueError(
+                    f"sample_start_mask_key={sample_start_mask_key!r} must contain boolean or 0/1 values; "
+                    f"got dtype={mask.dtype} values={sorted(unique_values)}."
+                )
+            mask = mask.astype(bool)
+        indices = np.flatnonzero(mask)
+        if len(indices) == 0:
+            raise ValueError(f"sample_start_mask_key={sample_start_mask_key!r} did not select any rows.")
+        return indices.astype(np.int64)
 
     def _get_query_indices_soft(
         self, idx: int, ep_idx: int
@@ -1683,7 +1740,12 @@ class LeRobotDataset(BaseDataset):
         src_ep = self.meta.episodes[ep_idx].get("original_episode_index", ep_idx)
         ovl = self._overlay
         chunk = src_ep // ovl["chunks_size"]
-        filename = ovl["video_path"].format(episode_chunk=chunk, video_key=vid_key, episode_index=src_ep)
+        filename = ovl["video_path"].format(
+            episode_chunk=chunk,
+            chunk_index=chunk,
+            video_key=vid_key,
+            episode_index=src_ep,
+        )
         local_path = ovl["source_root"] / filename
         if not local_path.is_file():
             hf_hub_download(
@@ -1846,6 +1908,8 @@ class LeRobotDataset(BaseDataset):
 
     @retry_random_on_failure
     def __getitem__(self, idx) -> dict:
+        if self.sample_start_indices is not None:
+            idx = int(self.sample_start_indices[idx])
         item = self.hf_dataset[idx]
         ep_idx = item["episode_index"].item()
 

@@ -1,0 +1,151 @@
+{
+  "manifest": "/data/OpenTau/claude/ph2d_v21/ph2d_manifest.csv",
+  "dataset_root": "/data/ph2d/duzetao/ph2d_20dim_v21",
+  "recommended_min_episodes_per_source": 20,
+  "recommended_coarse_tasks": [
+    "pick_cube",
+    "pick_dynamixel_box",
+    "pick_soda_can_or_bottle",
+    "pour_chocolate"
+  ],
+  "excluded_shared_tasks": [
+    "pick_box"
+  ],
+  "summary": [
+    {
+      "coarse_task": "pick_box",
+      "human_episodes": 144,
+      "robot_episodes": 4,
+      "human_frames": 17153,
+      "robot_frames": 1278,
+      "shared_human_robot": true,
+      "recommended_v1": false
+    },
+    {
+      "coarse_task": "pick_chocolate_bottle",
+      "human_episodes": 54,
+      "robot_episodes": 0,
+      "human_frames": 5918,
+      "robot_frames": 0,
+      "shared_human_robot": false,
+      "recommended_v1": false
+    },
+    {
+      "coarse_task": "pick_clementine",
+      "human_episodes": 74,
+      "robot_episodes": 0,
+      "human_frames": 7185,
+      "robot_frames": 0,
+      "shared_human_robot": false,
+      "recommended_v1": false
+    },
+    {
+      "coarse_task": "pick_cube",
+      "human_episodes": 58,
+      "robot_episodes": 107,
+      "human_frames": 6756,
+      "robot_frames": 27274,
+      "shared_human_robot": true,
+      "recommended_v1": true
+    },
+    {
+      "coarse_task": "pick_cylindrical_container",
+      "human_episodes": 96,
+      "robot_episodes": 0,
+      "human_frames": 18165,
+      "robot_frames": 0,
+      "shared_human_robot": false,
+      "recommended_v1": false
+    },
+    {
+      "coarse_task": "pick_dynamixel_box",
+      "human_episodes": 214,
+      "robot_episodes": 119,
+      "human_frames": 28091,
+      "robot_frames": 28369,
+      "shared_human_robot": true,
+      "recommended_v1": true
+    },
+    {
+      "coarse_task": "pick_pepsi_bottle",
+      "human_episodes": 0,
+      "robot_episodes": 110,
+      "human_frames": 0,
+      "robot_frames": 41177,
+      "shared_human_robot": false,
+      "recommended_v1": false
+    },
+    {
+      "coarse_task": "pick_socket",
+      "human_episodes": 58,
+      "robot_episodes": 0,
+      "human_frames": 6112,
+      "robot_frames": 0,
+      "shared_human_robot": false,
+      "recommended_v1": false
+    },
+    {
+      "coarse_task": "pick_soda_can_or_bottle",
+      "human_episodes": 98,
+      "robot_episodes": 161,
+      "human_frames": 13053,
+      "robot_frames": 49899,
+      "shared_human_robot": true,
+      "recommended_v1": true
+    },
+    {
+      "coarse_task": "pick_straw",
+      "human_episodes": 31,
+      "robot_episodes": 0,
+      "human_frames": 3147,
+      "robot_frames": 0,
+      "shared_human_robot": false,
+      "recommended_v1": false
+    },
+    {
+      "coarse_task": "pick_water_bottle",
+      "human_episodes": 52,
+      "robot_episodes": 0,
+      "human_frames": 6940,
+      "robot_frames": 0,
+      "shared_human_robot": false,
+      "recommended_v1": false
+    },
+    {
+      "coarse_task": "pick_zed_camera_box",
+      "human_episodes": 52,
+      "robot_episodes": 0,
+      "human_frames": 6508,
+      "robot_frames": 0,
+      "shared_human_robot": false,
+      "recommended_v1": false
+    },
+    {
+      "coarse_task": "pour_chocolate",
+      "human_episodes": 140,
+      "robot_episodes": 113,
+      "human_frames": 32986,
+      "robot_frames": 92878,
+      "shared_human_robot": true,
+      "recommended_v1": true
+    },
+    {
+      "coarse_task": "pour_tea",
+      "human_episodes": 41,
+      "robot_episodes": 0,
+      "human_frames": 8789,
+      "robot_frames": 0,
+      "shared_human_robot": false,
+      "recommended_v1": false
+    },
+    {
+      "coarse_task": "pour_water",
+      "human_episodes": 72,
+      "robot_episodes": 0,
+      "human_frames": 14858,
+      "robot_frames": 0,
+      "shared_human_robot": false,
+      "recommended_v1": false
+    }
+  ]
+}

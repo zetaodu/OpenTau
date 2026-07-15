@@ -1,0 +1,18 @@
+{
+  "splits": "/data/OpenTau/claude/ph2d_v21/ph2d_splits_h2r.json",
+  "raw_root": "/data/ph2d/duzetao/ph2d_20dim_v21",
+  "response_root": "/data/ph2d/duzetao/ph2d_20dim_v21_all_global_response",
+  "delta_response_root": "/data/ph2d/duzetao/ph2d_20dim_v21_all_global_response_ee_delta_action_stats",
+  "subtask_root": "/data/ph2d/duzetao/ph2d_20dim_v21_all_subtask_response",
+  "human_train_episodes": 407,
+  "robot_train_episodes": 400,
+  "steps": 20000,
+  "save_freq": 5000,
+  "action_only_config": "/data/OpenTau/configs/ph2d/train_ph2d_shared_h2r_50_50_pi05.json",
+  "global_response_config": "/data/OpenTau/configs/ph2d/train_ph2d_shared_h2r_50_50_global_response_pi05.json",
+  "canonical_prompt_response_config": "/data/OpenTau/configs/ph2d/train_ph2d_shared_h2r_50_50_canonical_prompt_response_pi05.json",
+  "canonical_prompt_response_no_fast_ce_config": "/data/OpenTau/configs/ph2d/train_ph2d_shared_h2r_50_50_canonical_prompt_response_no_fast_ce_pi05.json",
+  "canonical_prompt_response_delta_action_config": "/data/OpenTau/configs/ph2d/train_ph2d_shared_h2r_50_50_canonical_prompt_response_delta_action_pi05.json",
+  "original_prompt_subtask_response_config": "/data/OpenTau/configs/ph2d/train_ph2d_shared_h2r_50_50_original_prompt_subtask_response_pi05.json",
+  "canonical_prompt_subtask_response_config": "/data/OpenTau/configs/ph2d/train_ph2d_shared_h2r_50_50_canonical_prompt_subtask_response_pi05.json"
+}

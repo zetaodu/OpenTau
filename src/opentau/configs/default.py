@@ -91,6 +91,10 @@ class DatasetConfig:
     # optional standard data format mapping for the dataset if mapping is not already in standard_data_format_mapping.py
     data_features_name_mapping: dict[str, str] | None = None
 
+    # Optional boolean column used to filter valid training start frames while keeping
+    # the full episode available for action/observation chunk queries.
+    sample_start_mask_key: str | None = None
+
     # Ratio of the dataset to be used for validation. Please specify a value.
     # If `val_freq` is set to 0, a validation dataset will not be created and this value will be ignored.
     # Defaults to 0.05.

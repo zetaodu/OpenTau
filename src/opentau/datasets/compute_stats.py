@@ -274,7 +274,8 @@ def _assert_type_and_shape(stats_list: list[dict[str, dict]]) -> None:
                     raise ValueError("Number of dimensions must be at least 1, and is 0 instead.")
                 if k == "count" and v.shape != (1,):
                     raise ValueError(f"Shape of 'count' must be (1), but is {v.shape} instead.")
-                if "image" in fkey and k != "count" and v.shape != (3, 1, 1):
+                is_image_feature = fkey == "image" or fkey.startswith("observation.images")
+                if is_image_feature and k != "count" and v.shape != (3, 1, 1):
                     raise ValueError(f"Shape of '{k}' must be (3,1,1), but is {v.shape} instead.")
 
 

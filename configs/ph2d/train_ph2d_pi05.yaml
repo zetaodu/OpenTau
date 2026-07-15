@@ -45,7 +45,7 @@
         "optimizer_eps": 1e-08,
         "optimizer_weight_decay": 1e-10,
         "scheduler_warmup_steps": 1000,
-        "scheduler_decay_steps": 30000,123
+        "scheduler_decay_steps": 30000,
         
         "scheduler_decay_lr": 2.5e-06
     },
@@ -101,7 +101,7 @@
         "allow_resume": true,
         "disable_artifact": false
     },
-    "last_checkpoint_only": false
+    "last_checkpoint_only": false,
     # "env": {
     #     "type": "libero",
     #     "task": "libero_10",

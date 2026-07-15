@@ -837,7 +837,7 @@ def test_overlay_resolves_video_to_source_repo(tmp_path, monkeypatch, lerobot_da
         json.dumps(
             {
                 "video_path": "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4",
-                "chunks_size": 1000,
+                "chunks_size": 10000,
             }
         )
     )

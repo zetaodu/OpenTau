@@ -1,0 +1,16 @@
+coarse_task,human_episodes,robot_episodes,human_frames,robot_frames,shared_human_robot,recommended_v1
+pick_box,144,4,17153,1278,True,False
+pick_chocolate_bottle,54,0,5918,0,False,False
+pick_clementine,74,0,7185,0,False,False
+pick_cube,58,107,6756,27274,True,True
+pick_cylindrical_container,96,0,18165,0,False,False
+pick_dynamixel_box,214,119,28091,28369,True,True
+pick_pepsi_bottle,0,110,0,41177,False,False
+pick_socket,58,0,6112,0,False,False
+pick_soda_can_or_bottle,98,161,13053,49899,True,True
+pick_straw,31,0,3147,0,False,False
+pick_water_bottle,52,0,6940,0,False,False
+pick_zed_camera_box,52,0,6508,0,False,False
+pour_chocolate,140,113,32986,92878,True,True
+pour_tea,41,0,8789,0,False,False
+pour_water,72,0,14858,0,False,False

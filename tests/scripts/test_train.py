@@ -27,11 +27,14 @@ from types import SimpleNamespace
 
 import accelerate
 import pytest
+import torch
 
 from opentau.scripts.train import (
+    _detach_loss_snapshot,
     _find_unused_params_from_env,
     _mixture_weighted_aggregate,
     _sync_deepspeed_gradient_accumulation_steps,
+    _weighted_loss_sum,
 )
 from opentau.utils.logging_utils import AverageMeter, MetricsTracker
 
@@ -148,8 +151,43 @@ def test_deepspeed_mismatch_non_main_overrides_without_warning(caplog):
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
+def test_weighted_loss_sum_includes_arbitrary_loss_keys():
+    tensor_losses = {
+        "MSE": torch.tensor(1.0),
+        "CE": torch.tensor(2.0),
+        "ALIGN": torch.tensor(0.5),
+    }
+
+    loss = _weighted_loss_sum(tensor_losses, {"MSE": 1.0, "CE": 1.0, "ALIGN": 0.25})
+
+    assert loss.item() == pytest.approx(3.125)
+
+
+def test_detach_loss_snapshot_clones_arbitrary_tensor_losses():
+    losses = {
+        "MSE": torch.tensor(1.0, requires_grad=True),
+        "CE": torch.tensor(2.0, requires_grad=True),
+        "ALIGN": torch.tensor(0.5, requires_grad=True),
+    }
+    total = _weighted_loss_sum(losses, {"MSE": 0.0, "CE": 1.0, "ALIGN": 1.0})
+
+    snapshot = _detach_loss_snapshot(losses, total)
+
+    assert set(snapshot) == {"MSE", "CE", "ALIGN", "loss"}
+    assert all(not value.requires_grad for value in snapshot.values())
+    assert snapshot["loss"].item() == pytest.approx(2.5)
+
+    losses["ALIGN"].data.fill_(-1e20)
+    assert snapshot["ALIGN"].item() == pytest.approx(0.5)
+
+
 def _make_tracker(
-    loss: float, mse: float = 0.0, ce: float = 0.0, l1: float = 0.0, acc: float = 0.0
+    loss: float,
+    mse: float = 0.0,
+    ce: float = 0.0,
+    align: float = 0.0,
+    l1: float = 0.0,
+    acc: float = 0.0,
 ) -> MetricsTracker:
     """Build a ``MetricsTracker`` with one update per metric.
 
@@ -163,6 +201,7 @@ def _make_tracker(
             "loss": AverageMeter("val_total_loss", ":.3f"),
             "mse_loss": AverageMeter("val_mse_loss", ":.3f"),
             "ce_loss": AverageMeter("val_ce_loss", ":.3f"),
+            "align_loss": AverageMeter("val_align_loss", ":.3f"),
             "l1_loss": AverageMeter("val_l1_loss", ":.3f"),
             "accuracy": AverageMeter("val_accuracy", ":.3f"),
         },
@@ -170,6 +209,7 @@ def _make_tracker(
     tracker.loss = loss
     tracker.mse_loss = mse
     tracker.ce_loss = ce
+    tracker.align_loss = align
     tracker.l1_loss = l1
     tracker.accuracy = acc
     return tracker
@@ -202,21 +242,29 @@ class TestMixtureWeightedAggregate:
 
     def test_aggregates_all_metric_keys(self):
         trackers = {
-            "a": _make_tracker(loss=1.0, mse=2.0, ce=3.0, l1=4.0, acc=0.1),
-            "b": _make_tracker(loss=5.0, mse=6.0, ce=7.0, l1=8.0, acc=0.5),
+            "a": _make_tracker(loss=1.0, mse=2.0, ce=3.0, align=4.0, l1=5.0, acc=0.1),
+            "b": _make_tracker(loss=6.0, mse=7.0, ce=8.0, align=9.0, l1=10.0, acc=0.5),
         }
         weights = {"a": 1.0, "b": 3.0}
         agg = _mixture_weighted_aggregate(trackers, weights)
         # 0.25 * a + 0.75 * b
-        assert agg["loss"] == pytest.approx(0.25 * 1.0 + 0.75 * 5.0)
-        assert agg["mse_loss"] == pytest.approx(0.25 * 2.0 + 0.75 * 6.0)
-        assert agg["ce_loss"] == pytest.approx(0.25 * 3.0 + 0.75 * 7.0)
-        assert agg["l1_loss"] == pytest.approx(0.25 * 4.0 + 0.75 * 8.0)
+        assert agg["loss"] == pytest.approx(0.25 * 1.0 + 0.75 * 6.0)
+        assert agg["mse_loss"] == pytest.approx(0.25 * 2.0 + 0.75 * 7.0)
+        assert agg["ce_loss"] == pytest.approx(0.25 * 3.0 + 0.75 * 8.0)
+        assert agg["align_loss"] == pytest.approx(0.25 * 4.0 + 0.75 * 9.0)
+        assert agg["l1_loss"] == pytest.approx(0.25 * 5.0 + 0.75 * 10.0)
         assert agg["accuracy"] == pytest.approx(0.25 * 0.1 + 0.75 * 0.5)
 
     def test_empty_trackers_returns_zeros(self):
         agg = _mixture_weighted_aggregate({}, {})
-        assert agg == {"loss": 0.0, "mse_loss": 0.0, "ce_loss": 0.0, "l1_loss": 0.0, "accuracy": 0.0}
+        assert agg == {
+            "loss": 0.0,
+            "mse_loss": 0.0,
+            "ce_loss": 0.0,
+            "align_loss": 0.0,
+            "l1_loss": 0.0,
+            "accuracy": 0.0,
+        }
 
     def test_all_zero_weights_returns_zeros(self):
         trackers = {"a": _make_tracker(loss=1.0), "b": _make_tracker(loss=2.0)}

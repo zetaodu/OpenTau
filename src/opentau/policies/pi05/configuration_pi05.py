@@ -56,6 +56,23 @@ class PI05Config(PreTrainedConfig):
             Aloha simulation. Defaults to 0.
         prompt_max_length: Maximum length for tokenizer. Defaults to 256.
         discrete_action_max_length: Maximum length for discrete action tokens. Defaults to 32.
+        fast_action_ce_weight: Loss weight for FAST discrete action token CE. Defaults to 1.0.
+        constant_image_inputs: Replace real image pixels with a neutral constant image. Defaults to False.
+        zero_state_inputs: Replace state inputs with zeros after normalization. Defaults to False.
+        include_discrete_actions_in_prefix: Whether FAST discrete action tokens are appended to the VLM prefix.
+            Defaults to True.
+        embedding_alignment_weight: Internal weight for the optional prefix embedding alignment loss.
+            Defaults to 0.0, which disables the loss.
+        embedding_alignment_source_key: Batch key used to distinguish domains for alignment.
+            Defaults to "dataset_index".
+        embedding_alignment_same_response_only: Align only samples with the same response text. Defaults to True.
+        action_representation: Whether actions are kept absolute or converted to chunk-relative deltas.
+            In ``delta`` mode, selected action dimensions subtract the current state before normalization.
+            In ``ee_delta`` mode, each configured 9D pose slice is interpreted as xyz+rot6d and converted
+            into the current end-effector frame before normalization.
+        action_delta_mask: Optional per-dimension mask for ``delta`` action conversion. ``None`` means all
+            shared state/action dimensions use deltas.
+        action_delta_pose_slices: Optional 9D xyz+rot6d pose slices for ``ee_delta`` mode.
         proj_width: Width of the projection layer. Defaults to 1024.
         dropout: Dropout rate. Defaults to 0.1.
         num_steps: Number of flow matching steps for decoding. Defaults to 10.
@@ -115,6 +132,18 @@ class PI05Config(PreTrainedConfig):
 
     # Maximum length of the action tokens
     discrete_action_max_length: int = 32
+    fast_action_ce_weight: float = 1.0
+
+    # H2R alignment ablation switches. These default to the original PI05 behavior.
+    constant_image_inputs: bool = False
+    zero_state_inputs: bool = False
+    include_discrete_actions_in_prefix: bool = True
+    embedding_alignment_weight: float = 0.0
+    embedding_alignment_source_key: str = "dataset_index"
+    embedding_alignment_same_response_only: bool = True
+    action_representation: Literal["absolute", "delta", "ee_delta"] = "absolute"
+    action_delta_mask: list[bool] | None = None
+    action_delta_pose_slices: list[list[int]] | None = None
 
     # Projector
     proj_width: int = 1024
@@ -174,6 +203,36 @@ class PI05Config(PreTrainedConfig):
 
         if self.state_type not in ("discrete", "continuous"):
             raise ValueError(f"state_type must be 'discrete' or 'continuous', got '{self.state_type}'")
+        if self.action_representation not in ("absolute", "delta", "ee_delta"):
+            raise ValueError(
+                "action_representation must be 'absolute', 'delta', or 'ee_delta', "
+                f"got '{self.action_representation}'"
+            )
+        if self.action_delta_pose_slices is not None:
+            for pose_slice in self.action_delta_pose_slices:
+                if len(pose_slice) != 2:
+                    raise ValueError(
+                        f"Each action_delta_pose_slices entry must be [start, end], got {pose_slice}"
+                    )
+                if pose_slice[1] - pose_slice[0] != 9:
+                    raise ValueError(
+                        "Each action_delta_pose_slices entry must span exactly 9 dims "
+                        f"(xyz + rot6d), got {pose_slice}"
+                    )
+
+        if self.fast_action_ce_weight < 0:
+            raise ValueError(
+                f"fast_action_ce_weight must be non-negative, got {self.fast_action_ce_weight}"
+            )
+        if self.embedding_alignment_weight < 0:
+            raise ValueError(
+                "embedding_alignment_weight must be non-negative, "
+                f"got {self.embedding_alignment_weight}"
+            )
+        if not self.include_discrete_actions_in_prefix and self.fast_action_ce_weight != 0.0:
+            raise ValueError(
+                "fast_action_ce_weight must be 0.0 when include_discrete_actions_in_prefix is False"
+            )
 
         if self.max_delay > self.chunk_size:
             raise ValueError(

@@ -1,0 +1,16 @@
+{
+  "splits": "/data/OpenTau/claude/ph2d_v21/ph2d_splits_h2r.json",
+  "base_config": "/data/OpenTau/configs/ph2d/train_ph2d_shared_h2r_50_50_canonical_prompt_response_pi05.json",
+  "response_root": "/data/ph2d/duzetao/ph2d_20dim_v21_all_global_response",
+  "human_train_episodes": 407,
+  "robot_train_episodes": 400,
+  "steps": 5000,
+  "save_freq": 5000,
+  "outputs": {
+    "E0_constant_image_zero_state_response_only": "/data/OpenTau/configs/ph2d/train_ph2d_align_E0_constant_image_zero_state_response_only_pi05.json",
+    "E1_real_image_zero_state_response_only": "/data/OpenTau/configs/ph2d/train_ph2d_align_E1_real_image_zero_state_response_only_pi05.json",
+    "E2_real_image_real_state_response_only": "/data/OpenTau/configs/ph2d/train_ph2d_align_E2_real_image_real_state_response_only_pi05.json",
+    "E3_real_image_real_state_response_fast_ce": "/data/OpenTau/configs/ph2d/train_ph2d_align_E3_real_image_real_state_response_fast_ce_pi05.json",
+    "E4_full_6E": "/data/OpenTau/configs/ph2d/train_ph2d_align_E4_full_6E_pi05.json"
+  }
+}

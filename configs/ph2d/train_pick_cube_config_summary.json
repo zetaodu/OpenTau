@@ -1,0 +1,11 @@
+{
+  "coarse_task": "pick_cube",
+  "dataset_root": "/data/ph2d/duzetao/ph2d_20dim_v21",
+  "repo_id": "duzetao/ph2d_20dim_v21_video",
+  "human_train_episodes": 46,
+  "robot_train_episodes": 86,
+  "steps": 20000,
+  "save_freq": 5000,
+  "robot_only_config": "/data/OpenTau/configs/ph2d/train_pick_cube_robot_only_pi05.json",
+  "h2r_50_50_config": "/data/OpenTau/configs/ph2d/train_pick_cube_h2r_50_50_pi05.json"
+}

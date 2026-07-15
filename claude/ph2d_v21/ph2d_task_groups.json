@@ -1,0 +1,272 @@
+{
+  "pick_box": {
+    "operation": "pick_place",
+    "object_family": "box",
+    "shared_human_robot": true,
+    "episodes": 148,
+    "frames": 18431,
+    "sources": {
+      "human": 144,
+      "robot": 4
+    },
+    "embodiments": {
+      "h1_inspire": 4,
+      "human_avp": 116,
+      "human_zed": 28
+    },
+    "clean_tasks": {
+      "pick a brown box with the right hand and place it in the plastic bin": 56,
+      "grasp a brown cardboard box with the right hand and place it in a plastic box": 45,
+      "grasp a black and white zed camera box with the right hand and place it in a plastic box": 43,
+      "pick a black box with the right hand and place it in the plastic bin": 4
+    }
+  },
+  "pick_chocolate_bottle": {
+    "operation": "pick_place",
+    "object_family": "chocolate_bottle",
+    "shared_human_robot": false,
+    "episodes": 54,
+    "frames": 5918,
+    "sources": {
+      "human": 54
+    },
+    "embodiments": {
+      "human_avp": 54
+    },
+    "clean_tasks": {
+      "grasp a black chocolate bottle with the right hand and place it in the plastic bin": 54
+    }
+  },
+  "pick_clementine": {
+    "operation": "pick_place",
+    "object_family": "clementine",
+    "shared_human_robot": false,
+    "episodes": 74,
+    "frames": 7185,
+    "sources": {
+      "human": 74
+    },
+    "embodiments": {
+      "human_avp": 74
+    },
+    "clean_tasks": {
+      "pick up a clementine and place it in the plastic bin": 74
+    }
+  },
+  "pick_cube": {
+    "operation": "pick_place",
+    "object_family": "cube",
+    "shared_human_robot": true,
+    "episodes": 165,
+    "frames": 34030,
+    "sources": {
+      "human": 58,
+      "robot": 107
+    },
+    "embodiments": {
+      "h1_inspire": 107,
+      "human_avp": 58
+    },
+    "clean_tasks": {
+      "pick a pink cube with the right hand and place it in the plastic bin": 107,
+      "pick a colorful toy cube with the right hand and place it in the plastic bin": 58
+    }
+  },
+  "pick_cylindrical_container": {
+    "operation": "pick_place",
+    "object_family": "cylindrical_container",
+    "shared_human_robot": false,
+    "episodes": 96,
+    "frames": 18165,
+    "sources": {
+      "human": 96
+    },
+    "embodiments": {
+      "human_avp": 96
+    },
+    "clean_tasks": {
+      "grasp a white cylindrical container with the right hand and place it in the plastic bin": 96
+    }
+  },
+  "pick_dynamixel_box": {
+    "operation": "pick_place",
+    "object_family": "dynamixel_box",
+    "shared_human_robot": true,
+    "episodes": 333,
+    "frames": 56460,
+    "sources": {
+      "human": 214,
+      "robot": 119
+    },
+    "embodiments": {
+      "h1_inspire": 119,
+      "human_avp": 214
+    },
+    "clean_tasks": {
+      "pick a black dynamixel box with the right hand on the yellow mat and place it in the plastic bin": 165,
+      "pick a black dynamixel box with the right hand on the purple mat and place it in the plastic bin": 109,
+      "pick a white black dynamixel box with the right hand and place it in the plastic bin": 59
+    }
+  },
+  "pick_pepsi_bottle": {
+    "operation": "pick_place",
+    "object_family": "pepsi_bottle",
+    "shared_human_robot": false,
+    "episodes": 110,
+    "frames": 41177,
+    "sources": {
+      "robot": 110
+    },
+    "embodiments": {
+      "h1_inspire": 56,
+      "h1_inspire_sim": 54
+    },
+    "clean_tasks": {
+      "pick up the pepsi bottle and put in the yellow bin": 56,
+      "pick up the pepsi bottle from the right hand and put it in the gray basket": 54
+    }
+  },
+  "pick_socket": {
+    "operation": "pick_place",
+    "object_family": "socket",
+    "shared_human_robot": false,
+    "episodes": 58,
+    "frames": 6112,
+    "sources": {
+      "human": 58
+    },
+    "embodiments": {
+      "human_avp": 58
+    },
+    "clean_tasks": {
+      "pick a black socket with the right hand and place it in the plastic bin": 58
+    }
+  },
+  "pick_soda_can_or_bottle": {
+    "operation": "pick_place",
+    "object_family": "soda_can_or_bottle",
+    "shared_human_robot": true,
+    "episodes": 259,
+    "frames": 62952,
+    "sources": {
+      "human": 98,
+      "robot": 161
+    },
+    "embodiments": {
+      "h1_inspire": 161,
+      "human_avp": 82,
+      "human_zed": 16
+    },
+    "clean_tasks": {
+      "grasp a blue coke bottle with the right hand and place it in the plastic bin": 156,
+      "grasp a red mtn bottle with the right hand and place it in the plastic bin": 52,
+      "grasp a coca cola can with the right hand and place it in a plastic box": 16,
+      "grasp a coca cola zero can with the right hand and place it in a plastic box": 15,
+      "grasp a red coca cola can with the right hand and place it in a plastic box": 15,
+      "grasp a bottle of coke zero and place it in the plastic bin": 5
+    }
+  },
+  "pick_straw": {
+    "operation": "pick_place",
+    "object_family": "straw",
+    "shared_human_robot": false,
+    "episodes": 31,
+    "frames": 3147,
+    "sources": {
+      "human": 31
+    },
+    "embodiments": {
+      "human_avp": 31
+    },
+    "clean_tasks": {
+      "pick up a black drink straw and place it in the plastic bin": 31
+    }
+  },
+  "pick_water_bottle": {
+    "operation": "pick_place",
+    "object_family": "water_bottle",
+    "shared_human_robot": false,
+    "episodes": 52,
+    "frames": 6940,
+    "sources": {
+      "human": 52
+    },
+    "embodiments": {
+      "human_avp": 52
+    },
+    "clean_tasks": {
+      "grasp a plastic water bottle with the right hand and place it in the plastic bin": 52
+    }
+  },
+  "pick_zed_camera_box": {
+    "operation": "pick_place",
+    "object_family": "zed_camera_box",
+    "shared_human_robot": false,
+    "episodes": 52,
+    "frames": 6508,
+    "sources": {
+      "human": 52
+    },
+    "embodiments": {
+      "human_avp": 52
+    },
+    "clean_tasks": {
+      "grasp a white zed box with the right hand and place it in the plastic bin": 52
+    }
+  },
+  "pour_chocolate": {
+    "operation": "pour",
+    "object_family": "chocolate",
+    "shared_human_robot": true,
+    "episodes": 253,
+    "frames": 125864,
+    "sources": {
+      "human": 140,
+      "robot": 113
+    },
+    "embodiments": {
+      "h1_inspire": 113,
+      "human_avp": 140
+    },
+    "clean_tasks": {
+      "grasp a black chocolate bottle on the yellow plate with the right hand, grasp a gray plastic cup with the left hand, pour the black chocolate into the cup, place the cup back, place the bottle on the purple plate": 94,
+      "grasp a black chocolate bottle on the yellow plate with the right hand, grasp a red party cup with the left hand, pour the black chocolate into the cup, place the cup back, place the bottle on the purple plate": 58,
+      "grasp a red mtn bottle on the yellow plate with the right hand, grasp a gray plastic cup with the left hand, pour the black chocolate into the cup, place the cup back, place the bottle on the purple plate": 58,
+      "grasp a black chocolate bottle with the right hand, grasp a gray plastic cup with the left hand, pour black chocolate into the cup, place the cup and the bottle on the table": 24,
+      "grasp a bottle of black chocolate with the right hand, grasp a black plastic cup with the left hand, pour chocolate into the cup, place the cup and the bottle on the table": 19
+    }
+  },
+  "pour_tea": {
+    "operation": "pour",
+    "object_family": "tea",
+    "shared_human_robot": false,
+    "episodes": 41,
+    "frames": 8789,
+    "sources": {
+      "human": 41
+    },
+    "embodiments": {
+      "human_avp": 41
+    },
+    "clean_tasks": {
+      "grasp a bottle of green tea with the right hand, grasp a blue plastic cup with the left hand, pour tea into the cup, place the cup and the bottle on the table": 21,
+      "grasp a bottle of green tea with the right hand, grasp a blue glass cup with the left hand, pour tea into the cup, place the cup and the bottle on the table": 20
+    }
+  },
+  "pour_water": {
+    "operation": "pour",
+    "object_family": "water",
+    "shared_human_robot": false,
+    "episodes": 72,
+    "frames": 14858,
+    "sources": {
+      "human": 72
+    },
+    "embodiments": {
+      "human_avp": 72
+    },
+    "clean_tasks": {
+      "grasp a bottle of water with the right hand, grasp a blue glass cup with the left hand, pour water into the cup, place the cup and the bottle on the table": 72
+    }
+  }
+}

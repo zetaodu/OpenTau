@@ -67,7 +67,7 @@ from typing import List, Optional
 
 import numpy as np
 import torch
-from torch.utils.data import ConcatDataset, DataLoader, Sampler
+from torch.utils.data import ConcatDataset, DataLoader, Dataset, Sampler
 
 from opentau.configs.train import TrainPipelineConfig
 from opentau.datasets.compute_stats import aggregate_stats
@@ -297,6 +297,26 @@ class HierarchicalSampler(Sampler[int]):
                 yield int(idx)
 
 
+class _DatasetWithIndex(Dataset):
+    """Thin wrapper that exposes the mixture component index in each sample."""
+
+    def __init__(self, dataset: BaseDataset, dataset_index: int):
+        self.dataset = dataset
+        self.dataset_index = dataset_index
+        self.meta = dataset.meta
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+    def __getitem__(self, index: int) -> dict:
+        item = dict(self.dataset[index])
+        item["dataset_index"] = torch.tensor(self.dataset_index, dtype=torch.long)
+        return item
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.dataset, name)
+
+
 class WeightedDatasetMixture:
     """
     A class to combine multiple PyTorch Datasets and create a DataLoader
@@ -333,7 +353,7 @@ class WeightedDatasetMixture:
             )
 
         self.cfg = cfg
-        self.datasets = datasets
+        self.datasets = [_DatasetWithIndex(ds, idx) for idx, ds in enumerate(datasets)]
         self.dataset_weights = dataset_weights
         self.action_freq = action_freq  # Frequency used for resampling action output
         self.dataset_names = self._make_dataset_names(cfg, datasets)  # For logging
@@ -341,7 +361,7 @@ class WeightedDatasetMixture:
         logging.info("Initializing WeightedDatasetMixture...")
         self._log_dataset_info()
 
-        self.concatenated_dataset: ConcatDataset = ConcatDataset(datasets)
+        self.concatenated_dataset: ConcatDataset = ConcatDataset(self.datasets)
         logging.info(f"Total length of concatenated dataset: {len(self.concatenated_dataset)}")
 
         self.sample_weights: torch.Tensor = self._calculate_sample_weights()

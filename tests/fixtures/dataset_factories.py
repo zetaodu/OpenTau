@@ -338,7 +338,7 @@ def lerobot_dataset_metadata():
         "total_tasks": 1,
         "total_videos": 3,
         "total_chunks": 1,
-        "chunks_size": 1000,
+        "chunks_size": 10000,
         "fps": DEFAULT_FPS,
         "splits": {},
         "data_path": "data.parquet",
